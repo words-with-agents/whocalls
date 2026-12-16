@@ -7,7 +7,8 @@ const config: UserConfig = defineConfig({
   staged: {
     "*": "vp check --fix",
   },
-  fmt: { ignorePatterns: ["**/dist/**", "design/**"] },
+  // The UI fixtures are scanner input, odd line breaks included.
+  fmt: { ignorePatterns: ["**/dist/**", "design/**", "test/fixtures/**"] },
   lint: {
     ignorePatterns: ["**/dist/**"],
     options: { typeAware: true, typeCheck: false },
