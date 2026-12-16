@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vite-plus/test";
+import packageJson from "../package.json" with { type: "json" };
 
 describe("dist", () => {
   it("exports the core", async () => {
@@ -58,7 +59,7 @@ export const registry = createRegistry([ping], { name: "net", version: "1.0.0", 
     const { stdout } = await promisify(execFile)("node", ["dist/bin.mjs", module, "--json"]);
     expect(JSON.parse(stdout).answer).toContain("| net.ping  | net ping | ping ");
     const version = await promisify(execFile)("node", ["dist/bin.mjs", "--version"]);
-    expect(version.stdout).toContain("0.0.0");
+    expect(version.stdout).toContain(packageJson.version);
   });
 
   it("says how to run a TypeScript registry when Node cannot", async () => {
