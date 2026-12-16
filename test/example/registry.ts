@@ -10,7 +10,7 @@ const environment = v.pipe(
   v.description("The environment the flag lives in."),
 );
 
-export const findFlags = operation({
+const findFlags = operation({
   name: "flags.find",
   kind: "read",
   description:
@@ -37,7 +37,7 @@ export const findFlags = operation({
   mcp: { tool: "find_flags", title: "Find flags" },
 });
 
-export const postNotice = operation({
+const postNotice = operation({
   name: "notices.post",
   kind: "write",
   description: "Posts a notice to the team channel. Setting a flag posts one on its own.",
@@ -52,7 +52,7 @@ export const postNotice = operation({
   mcp: { via: "flags.set" },
 });
 
-export const setFlag = operation({
+const setFlag = operation({
   name: "flags.set",
   kind: "write",
   description:
@@ -90,7 +90,7 @@ export const setFlag = operation({
   mcp: { tool: "set_flag", title: "Set a flag" },
 });
 
-export const exportFlags = operation({
+const exportFlags = operation({
   name: "flags.export",
   kind: "read",
   description: "Exports every flag of an environment as CSV, for audits and spreadsheets.",
@@ -104,7 +104,7 @@ export const exportFlags = operation({
   mcp: { catalog: true },
 });
 
-export const clearCache = operation({
+const clearCache = operation({
   name: "cache.clear",
   kind: "destructive",
   description:
@@ -129,7 +129,7 @@ export const clearCache = operation({
   },
 });
 
-export const rotateKeys = operation({
+const rotateKeys = operation({
   name: "keys.rotate",
   kind: "destructive",
   description:

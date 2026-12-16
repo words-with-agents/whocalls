@@ -1,6 +1,6 @@
 // The feature flag tool every test and the README share: an in-memory store and who is asking.
-export type Environment = "staging" | "production";
-export type FlagState = "on" | "off";
+type Environment = "staging" | "production";
+type FlagState = "on" | "off";
 
 export interface Flag {
   environment: Environment;
@@ -15,14 +15,14 @@ export interface App {
   grants: Set<string>;
 }
 
-export interface Store {
+interface Store {
   flags: Flag[];
   notices: string[];
   cacheClears: number;
   keyVersion: number;
 }
 
-export function createStore(): Store {
+function createStore(): Store {
   return {
     flags: [
       { environment: "staging", flag: "checkout", state: "on" },
