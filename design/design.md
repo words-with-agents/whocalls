@@ -139,7 +139,7 @@ type OperationOutput<R, Name>;        // the handler's output
 `createRegistry` throws an `OperationDefinitionError` naming the operation when:
 
 - a name is malformed or duplicated, or two operations claim one MCP tool name or one CLI command;
-- `description` is empty, or a write or destructive operation has no `report`;
+- `description` is empty, or a write or destructive operation has no `report`, with an example to paste: `` report: (output, input) => `Set ${input.flag} to ${output.state}.` ``;
 - an operation has neither an `mcp` entry nor `exclude.mcp` while `callers` includes `"mcp"`, or has both;
 - `mcp.tool` is not snake case or is one of the four catalog tool names, `mcp.via` names a missing operation, an operation that is not a `tool`, or one whose kind is weaker than the covered operation (`read` < `write` < `destructive`);
 - an `exclude` reason is empty, or names a caller that is neither built in (`cli`, `mcp`, `http`, `ui`) nor served, so one operation list can feed registries that serve different callers;

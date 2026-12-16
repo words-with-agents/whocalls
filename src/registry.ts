@@ -369,6 +369,8 @@ function distance(a: string, b: string): number {
 const SEGMENT = "[a-z][a-z0-9]*(?:-[a-z0-9]+)*";
 const NAME = new RegExp(`^${SEGMENT}(?:\\.${SEGMENT})+$`);
 const SNAKE_CASE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
+// Shown in the error as code to paste, so its template literal stays unevaluated.
+const REPORT_EXAMPLE = "report: (output, input) => `Set ${input.flag} to ${output.state}.`";
 const STRENGTH: Record<Kind, number> = { read: 0, write: 1, destructive: 2 };
 const CATALOG_TOOL_NAMES = new Set<string>(Object.values(CATALOG_TOOLS));
 const BUILT_IN_CALLERS = new Set<Caller>(["cli", "mcp", "http", "ui"]);
@@ -399,7 +401,9 @@ function assertDefinitions(
       fail("description is empty: say when to use it, its side effects and when it declines.");
     }
     if (op.kind !== "read" && !op.report) {
-      fail(`a ${op.kind} operation needs a report that says in one sentence what happened.`);
+      fail(
+        `a ${op.kind} operation needs a report, the sentence people and models read after it runs. Add one, such as ${REPORT_EXAMPLE}.`,
+      );
     }
     if (!isStandardSchema(op.input)) {
       fail(

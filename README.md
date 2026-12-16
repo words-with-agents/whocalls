@@ -405,7 +405,7 @@ interface Failure {
 - `"no"`: a read, a dry run, a handler that returned `unchanged(output, message)`, or a failure before the handler started.
 - `"unknown"`: a write or destructive handler threw or timed out after it started. Check before you run it again. A handler that knows nothing changed throws an `OperationError` with `changed: "no"`.
 
-A write or destructive operation needs a `report`, one sentence that becomes the `message`. These are the examples above, run (`durationMs` left out):
+A write or destructive operation needs a `report`, one sentence that becomes the `message`; without one, `createRegistry` throws and shows a report to add. These are the examples above, run (`durationMs` left out):
 
 <!-- example: calls.ts -->
 

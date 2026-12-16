@@ -118,8 +118,8 @@ describe("createRegistry", () => {
   });
 
   it.each(["write", "destructive"] as const)("rejects a %s operation without report", (kind) => {
-    expect(definitionError([read("a.b", { kind })]).message).toMatch(
-      new RegExp(`a ${kind} operation needs a report`),
+    expect(definitionError([read("a.b", { kind })]).message).toBe(
+      `a.b: a ${kind} operation needs a report, the sentence people and models read after it runs. Add one, such as report: (output, input) => \`Set \${input.flag} to \${output.state}.\`.`,
     );
   });
 
