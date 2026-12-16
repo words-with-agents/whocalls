@@ -3,7 +3,7 @@
   // knip does not map the dist paths in package.json `exports` back to src, so the subpath
   // entries are listed here, next to the tests. A `!` marks what `knip --production` uses.
   "entry": [
-    "src/{index,mcp,http,client,cli,check,vite,bin}.ts!",
+    "src/{index,mcp,http,client,remote,cli,check,vite,bin}.ts!",
     "test/**/*.test.ts",
     "test/readme/**/*.ts",
   ],

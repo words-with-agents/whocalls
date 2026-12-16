@@ -317,7 +317,7 @@ export function createRegistry<const Ops extends readonly Operation[]>(
 }
 
 /** Why `caller` cannot call `op` directly, or `undefined` when it can. */
-function exclusionOf(op: Operation<never>, caller: Caller): string | undefined {
+export function exclusionOf(op: Operation<never>, caller: Caller): string | undefined {
   const reason = op.exclude?.[caller];
   if (reason !== undefined) return reason;
   if (caller === "mcp" && op.mcp && "via" in op.mcp) {
@@ -350,7 +350,7 @@ function withTimeout<T>(
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
-async function hashInput(operation: string, input: unknown): Promise<string> {
+export async function hashInput(operation: string, input: unknown): Promise<string> {
   const text = `${operation}\n${JSON.stringify(input, sortKeys)}`;
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");

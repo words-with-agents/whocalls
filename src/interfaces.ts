@@ -1,5 +1,5 @@
 // What each interface serves, in the shapes the adapters produce and the check reads.
-import type { Kind, Operation } from "./operation.ts";
+import type { Caller, Kind, Operation } from "./operation.ts";
 
 /** Tools the MCP server adds when a listed operation is `catalog: true`. */
 export const CATALOG_TOOLS = {
@@ -59,10 +59,12 @@ export interface CliCommand {
 /** What `GET <base>` returns: the operations this caller may use, and those it is refused with what it needs. */
 export interface HttpManifest {
   name: string;
+  version: string;
   operations: HttpManifestOperation[];
   denied: (HttpManifestOperation & { needs: string })[];
 }
 
+/** An operation as its definition declares it, without the functions, so another process can serve it. */
 export interface HttpManifestOperation {
   name: string;
   kind: Kind;
@@ -70,6 +72,15 @@ export interface HttpManifestOperation {
   description: string;
   /** Standard JSON Schema of the input, target `draft-2020-12`. */
   inputSchema: Record<string, unknown>;
+  idempotent?: boolean;
+  additive?: true;
+  openWorld?: boolean;
+  longRunning?: true;
+  /** It may need a person's approval: `approval` is set, as `"person"` or a predicate on the input. */
+  approval?: true;
+  mcp?: { tool: string; title: string } | { via: string } | { catalog: true };
+  cli?: { command?: string[]; positional?: string[]; default?: true };
+  exclude?: Partial<Record<Caller, string>>;
 }
 
 /** What `scanClientCalls` returns: per file, the operations it calls through the typed client. Files with no call are left out. */

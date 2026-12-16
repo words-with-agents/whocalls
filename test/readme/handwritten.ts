@@ -25,9 +25,8 @@ export const { problems } = checkInterfaces(registry, {
     { command: ["flags", "set"], operation: "flags.set" },
     { command: ["cache", "clear"], operation: "cache.clear" },
   ]),
-  // The body of `GET /operations`.
+  // The operations in the body of `GET /operations`.
   http: httpSurface({
-    name: "flags",
     operations: [
       route("flags.find", "read"),
       route("flags.set", "write"),

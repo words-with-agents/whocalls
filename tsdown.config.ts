@@ -1,7 +1,7 @@
 // ESM with types, one entry per subpath export, and publint on the result.
 import { defineConfig, type UserConfig } from "tsdown";
 
-const subpaths = ["mcp", "http", "client", "cli", "check", "vite", "bin"] as const;
+const subpaths = ["mcp", "http", "client", "remote", "cli", "check", "vite", "bin"] as const;
 
 const config: UserConfig = defineConfig({
   entry: {

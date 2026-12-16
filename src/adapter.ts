@@ -8,6 +8,9 @@ export type HostContext<App = unknown> = Omit<CallContext<App>, "caller" | "conf
 /** The header a UI sends so its calls count as the `ui` caller. */
 export const CALLER_HEADER = "whocalls-caller";
 
+/** The header a request sends to be read-only. It can only narrow what the host's context allows. */
+export const READ_ONLY_HEADER = "whocalls-read-only";
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

@@ -95,6 +95,7 @@ describe("README examples", () => {
         "mcp.ts",
         "missing.ts",
         "registry.ts",
+        "remote.ts",
         "scan.ts",
         "ui/flags.ts",
         "usage.ts",
@@ -169,6 +170,58 @@ describe("README claims", () => {
       "MISSING",
       "NO_SURFACE",
     ]);
+  });
+
+  it("a console runs the app's operations over HTTP, and a person's --yes reaches the app as a proof", async () => {
+    const { appHandler, consoleRegistry } = await import("./readme/remote.ts");
+    const app = createApp();
+    const handler = appHandler(app, "approval key");
+    const fetch: typeof globalThis.fetch = (input, init) => handler.fetch(new Request(input, init));
+    const acme = await consoleRegistry(
+      "https://acme.example/operations",
+      "t0k3n",
+      "approval key",
+      fetch,
+    );
+    const run = async (...args: string[]) => {
+      const { io, stdout } = fakeIo();
+      const cli = createCli(acme, {
+        context: () => ({ app: undefined, user: { id: "maxi" } }),
+        io,
+      });
+      return { code: await cli.run([...args, "--json"]), result: JSON.parse(stdout()) as Result };
+    };
+    const set = [
+      "flags",
+      "set",
+      "--environment",
+      "production",
+      "--flag",
+      "checkout",
+      "--state",
+      "off",
+    ];
+    expect((await run(...set)).result).toMatchObject({
+      failure: { code: "WHOCALLS_APPROVAL_REQUIRED" },
+    });
+    expect(await run(...set, "--yes")).toMatchObject({
+      code: 0,
+      result: { ok: true, changed: "yes" },
+    });
+    expect(app.flags.get("production/checkout")).toBe("off");
+    // A proof made with another key approves nothing.
+    const forged = await consoleRegistry(
+      "https://acme.example/operations",
+      "t0k3n",
+      "guess",
+      fetch,
+    );
+    const refused = await forged.call(
+      "flags.set",
+      { environment: "production", flag: "dark-mode", state: "on" },
+      { caller: "cli", app: undefined, confirmedByPerson: true },
+    );
+    expect(!refused.ok && refused.failure.code).toBe("WHOCALLS_APPROVAL_REQUIRED");
   });
 
   it("the plugin applies to builds", async () => {

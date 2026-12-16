@@ -1,0 +1,208 @@
+// A registry whose operations run in another process, behind `createHttpHandler`. The adapters
+// get the same contract; validation, `allow`, approval and the handlers stay on the remote side.
+import { READ_ONLY_HEADER, isRecord, refusal } from "./adapter.ts";
+import type { HttpManifest, HttpManifestOperation } from "./interfaces.ts";
+import type { CallContext, Caller, Failure, Operation, Result } from "./operation.ts";
+import { closest, exclusionOf, hashInput, type Denied, type Registry } from "./registry.ts";
+
+type RemoteHeaders = Headers | Record<string, string>;
+
+/** What the `headers` function of a remote registry gets: who calls, and for a call, what it sends. */
+export interface RemoteRequest<App> {
+  ctx: CallContext<App>;
+  /** Set for a call, unset when the registry reads the manifest for `list` or `denied`. */
+  call?: {
+    operation: string;
+    input: unknown;
+    /** The remote's `inputHash` for this input when its schema adds no defaults: sign it to prove an approval. */
+    inputHash: string;
+  };
+}
+
+export interface RemoteRegistryOptions<App> {
+  /** What `GET <base>` returned, from `fetchManifest` or saved at build time. */
+  manifest: HttpManifest;
+  /** The handler's base URL, such as `https://flags.example/operations`. */
+  baseUrl: string;
+  /** The interfaces this process serves. */
+  callers: Caller[];
+  fetch?: typeof globalThis.fetch;
+  /**
+   * Sent with every request: who is asking, signed for the remote's `context()`, and the proof of a
+   * person's approval when `ctx.confirmedByPerson` is set. `confirmedByPerson` itself is never sent.
+   */
+  headers?(request: RemoteRequest<App>): RemoteHeaders | Promise<RemoteHeaders>;
+  /** How long a call waits for its answer. Defaults to 30 seconds; a `longRunning` operation waits as long as it takes. */
+  timeoutMs?: number;
+}
+
+/** Reads `GET <base>`: the manifest `createRemoteRegistry` builds its operations from. */
+export async function fetchManifest(options: {
+  baseUrl: string;
+  fetch?: typeof globalThis.fetch;
+  headers?: RemoteHeaders;
+}): Promise<HttpManifest> {
+  const base = options.baseUrl.replace(/\/$/, "");
+  const response = await (options.fetch ?? globalThis.fetch)(base, { headers: options.headers });
+  if (!response.ok) throw new Error(`GET ${base} answered ${response.status}.`);
+  return (await response.json()) as HttpManifest;
+}
+
+/**
+ * The `Registry` contract over another process's HTTP handler, for `createCli`, `createMcpServer`
+ * and `checkInterfaces`. `call` forwards the input and returns the remote's `Result` untouched.
+ */
+export function createRemoteRegistry<App = undefined>(
+  options: RemoteRegistryOptions<App>,
+): Registry<App> {
+  const base = options.baseUrl.replace(/\/$/, "");
+  const fetcher = options.fetch ?? globalThis.fetch;
+  const limit = options.timeoutMs ?? 30_000;
+  // Denied entries are operations too: another caller may be allowed them.
+  const operations = [...options.manifest.operations, ...options.manifest.denied].map((entry) =>
+    operationOf<App>(entry),
+  );
+  const byName = new Map(operations.map((op) => [op.name, op]));
+
+  async function headersFor(request: RemoteRequest<App>): Promise<Headers> {
+    const headers = new Headers(await options.headers?.(request));
+    if (request.ctx.readOnly) headers.set(READ_ONLY_HEADER, "1");
+    return headers;
+  }
+
+  async function manifestFor(ctx: CallContext<App>): Promise<HttpManifest> {
+    const response = await fetcher(base, {
+      headers: await headersFor({ ctx }),
+      signal: ctx.signal,
+    });
+    if (!response.ok) throw new Error(`GET ${base} answered ${response.status}.`);
+    return (await response.json()) as HttpManifest;
+  }
+
+  /** The remote's entries this caller is served here; an operation the remote added since the manifest was read has no stub. */
+  function served<Entry extends { name: string }>(entries: Entry[], caller: Caller) {
+    return entries.flatMap((entry) => {
+      const op = byName.get(entry.name);
+      return op && exclusionOf(op, caller) === undefined ? [{ entry, op }] : [];
+    });
+  }
+
+  async function call(name: string, input: unknown, ctx: CallContext<App>): Promise<Result> {
+    const op = byName.get(name);
+    if (!op) {
+      return refusal(name, {
+        code: "WHOCALLS_UNKNOWN_OPERATION",
+        why: `${options.manifest.name} has no operation named "${name}".`,
+        fix: `Use one of: ${closest(name, [...byName.keys()]).join(", ")}.`,
+      });
+    }
+    // The remote sees the caller `http`, so this caller's exclusions are checked here.
+    const excluded = exclusionOf(op, ctx.caller);
+    if (excluded) return refusal(name, { code: "WHOCALLS_EXCLUDED", why: excluded });
+
+    const started = performance.now();
+    const failed = (failure: Failure): Result => ({
+      ok: false,
+      operation: name,
+      // The request may have reached the handler before the answer was lost.
+      changed: op.kind === "read" ? "no" : "unknown",
+      failure,
+      durationMs: Math.round(performance.now() - started),
+    });
+    const waited = op.longRunning ? undefined : limit;
+    const timeout = waited === undefined ? undefined : AbortSignal.timeout(waited);
+    const signals = [ctx.signal, timeout].filter((signal) => signal !== undefined);
+    const headers = await headersFor({
+      ctx,
+      call: { operation: name, input, inputHash: await hashInput(name, input) },
+    });
+    headers.set("content-type", "application/json");
+    let response: Response;
+    try {
+      response = await fetcher(`${base}/${name}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(input),
+        signal: signals.length > 0 ? AbortSignal.any(signals) : undefined,
+      });
+    } catch (error) {
+      if (timeout?.aborted) {
+        return failed({
+          code: "WHOCALLS_TIMEOUT",
+          why: `${name} got no answer from ${base} within ${waited} ms.`,
+          fix:
+            op.kind === "read"
+              ? "Call again with a narrower input."
+              : "Check what it changed before calling again.",
+        });
+      }
+      return failed({
+        code: "WHOCALLS_REMOTE_FAILED",
+        why: `${name} could not reach ${base}: ${error instanceof Error ? error.message : String(error)}`,
+        fix: "Check that the remote is up and its URL is right, then call again.",
+      });
+    }
+    // The handler answers every status with a Result; a proxy or an authentication layer in front of it does not.
+    const body: unknown = await response.json().catch(() => undefined);
+    if (isRecord(body) && typeof body.ok === "boolean") return body as Result;
+    return failed({
+      code: "WHOCALLS_REMOTE_FAILED",
+      why: `${base} answered ${name} with ${response.status} and no whocalls Result.`,
+      fix: "Check the remote's URL and the credentials this host sends.",
+      status: response.status >= 400 ? response.status : 502,
+    });
+  }
+
+  return {
+    operations,
+    options: {
+      name: options.manifest.name,
+      version: options.manifest.version,
+      callers: options.callers,
+    },
+    call,
+    async list(ctx) {
+      return served((await manifestFor(ctx)).operations, ctx.caller).map(({ op }) => op);
+    },
+    async denied(ctx): Promise<Denied<App>[]> {
+      return served((await manifestFor(ctx)).denied, ctx.caller).map(({ entry, op }) => ({
+        operation: op,
+        needs: entry.needs,
+      }));
+    },
+    get: (name) => byName.get(name),
+  };
+}
+
+/** An operation the adapters can serve: the remote's definition, with an input that passes everything to the remote. */
+function operationOf<App>(entry: HttpManifestOperation): Operation<App> {
+  // Field by field, so `needs` of a denied entry, which is about one caller, stays out.
+  const { name, kind, summary, description, inputSchema } = entry;
+  const schema = () => inputSchema;
+  return {
+    name,
+    kind,
+    summary,
+    description,
+    idempotent: entry.idempotent,
+    additive: entry.additive,
+    openWorld: entry.openWorld,
+    longRunning: entry.longRunning,
+    approval: entry.approval && "person",
+    mcp: entry.mcp,
+    cli: entry.cli,
+    exclude: entry.exclude,
+    input: {
+      "~standard": {
+        version: 1,
+        vendor: "whocalls-remote",
+        // The remote validates, so a call reaches it and its issues come back in the Result.
+        validate: (value) => ({ value }),
+        jsonSchema: { input: schema, output: schema },
+      },
+    },
+    run: () => {
+      throw new Error(`${name} runs in the remote process; call it through the registry.`);
+    },
+  };
+}

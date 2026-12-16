@@ -54,6 +54,7 @@ const commands: CliCommand[] = registry.operations.map((op) => ({
 }));
 const manifest: HttpManifest = {
   name: "flags",
+  version: "1.2.3",
   operations: registry.operations.map((op) => ({
     name: op.name,
     kind: op.kind,

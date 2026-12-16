@@ -545,6 +545,120 @@ When a model finds no tool for a job, `allow` or read-only mode is usually why: 
 
 A host whose `context()` leaves `user` out for an unauthenticated request sees every write in that list, which is the first thing to check when write tools vanish.
 
+## Operations in another process
+
+A console or a CLI often serves operations that run in the app's process, not its own. `createRemoteRegistry` from `whocalls/remote` reads the app's HTTP manifest and gives the local host the same `Registry`, so `createCli`, `createMcpServer` and `checkInterfaces` work on it unchanged. The manifest carries what the adapters read: kind, summary, description, the input's JSON Schema, the `mcp`, `cli` and `exclude` entries, and the hints. A call checks this caller's exclusions here, then posts the input to the app, where validation, `allow`, approval and the handler run, and returns the app's `Result` untouched, failures included.
+
+Approval never travels in the input, and `confirmedByPerson` is never sent. When a person approves at the local CLI prompt, the `headers` function signs that exact request with a key the model cannot read; the app's `context` keeps the proof and its `approval.check` verifies it:
+
+<!-- example: remote.ts -->
+
+```ts
+import { createHmac } from "node:crypto";
+import { createRegistry, type Operation, type Registry } from "whocalls";
+import { createHttpHandler, type HttpHandler } from "whocalls/http";
+import { createRemoteRegistry, fetchManifest } from "whocalls/remote";
+import { registry, type App } from "./registry.ts";
+
+/** "A person approved this exact request", signed with a key both hosts hold and no model can read. */
+export const approvalProof = (key: string, operation: string, inputHash: string): string =>
+  createHmac("sha256", key).update(`${operation}\n${inputHash}`).digest("hex");
+
+// The app's host runs the operations. Its context keeps the proof, and its check verifies it.
+export function appHandler(app: App, key: string): HttpHandler {
+  const operations: readonly Operation<App & { proof?: string }>[] = registry.operations;
+  const acme = createRegistry(operations, {
+    ...registry.options,
+    approval: {
+      check: ({ operation, inputHash, ctx }) =>
+        ctx.app.proof === approvalProof(key, operation, inputHash),
+    },
+  });
+  return createHttpHandler(acme, {
+    context: (request) => ({
+      app: { ...app, proof: request.headers.get("whocalls-approval") ?? undefined },
+      ...(request.headers.has("authorization") ? { user: { id: "maxi" } } : {}),
+    }),
+  });
+}
+
+// The console's host runs none of them. Pass this registry to `createCli` or `createMcpServer`.
+export async function consoleRegistry(
+  baseUrl: string,
+  token: string,
+  key: string,
+  fetch = globalThis.fetch,
+): Promise<Registry<undefined>> {
+  const authorization = `Bearer ${token}`;
+  return createRemoteRegistry({
+    manifest: await fetchManifest({ baseUrl, fetch, headers: { authorization } }),
+    baseUrl,
+    fetch,
+    callers: ["cli"],
+    headers: ({ ctx, call }) => ({
+      authorization,
+      // A person answered the CLI's prompt: the app gets proof of this request, never a boolean.
+      ...(ctx.confirmedByPerson && call
+        ? { "whocalls-approval": approvalProof(key, call.operation, call.inputHash) }
+        : {}),
+    }),
+  });
+}
+```
+
+`call.inputHash` is the hash the app's check gets when its schema adds no defaults; send the input complete. A real proof also names the user and an expiry. `headers` runs for every request, including the manifest reads behind `list` and `denied`, so it is also where the signed session goes. A call waits 30 seconds (`timeoutMs`), and a `longRunning` operation as long as it takes. When the app cannot be reached, or answers without a `Result`, as an authentication layer in front of it may, the call fails with `WHOCALLS_import { createHmac } from "node:crypto";
+import { createRegistry, type Operation, type Registry } from "whocalls";
+import { createHttpHandler, type HttpHandler } from "whocalls/http";
+import { createRemoteRegistry, fetchManifest } from "whocalls/remote";
+import { registry, type App } from "./registry.ts";
+
+/** "A person approved this exact request", signed with a key both hosts hold and no model can read. */
+export const approvalProof = (key: string, operation: string, inputHash: string): string =>
+createHmac("sha256", key).update(`${operation}\n${inputHash}`).digest("hex");
+
+// The app's host runs the operations. Its context keeps the proof, and its check verifies it.
+export function appHandler(app: App, key: string): HttpHandler {
+const operations: readonly Operation<App & { proof?: string }>[] = registry.operations;
+const acme = createRegistry(operations, {
+...registry.options,
+approval: {
+check: ({ operation, inputHash, ctx }) =>
+ctx.app.proof === approvalProof(key, operation, inputHash),
+},
+});
+return createHttpHandler(acme, {
+context: (request) => ({
+app: { ...app, proof: request.headers.get("whocalls-approval") ?? undefined },
+...(request.headers.has("authorization") ? { user: { id: "maxi" } } : {}),
+}),
+});
+}
+
+// The console's host runs none of them. Pass this registry to `createCli` or `createMcpServer`.
+export async function consoleRegistry(
+baseUrl: string,
+token: string,
+key: string,
+fetch = globalThis.fetch,
+): Promise<Registry<undefined>> {
+const authorization = `Bearer ${token}`;
+return createRemoteRegistry({
+manifest: await fetchManifest({ baseUrl, fetch, headers: { authorization } }),
+baseUrl,
+fetch,
+callers: ["cli"],
+headers: ({ ctx, call }) => ({
+authorization,
+// A person answered the CLI's prompt: the app gets proof of this request, never a boolean.
+...(ctx.confirmedByPerson && call
+? { "whocalls-approval": approvalProof(key, call.operation, call.inputHash) }
+: {}),
+}),
+});
+}_FAILED`, and with `changed: "unknown"` for a write, since the request may have reached it.
+
+What stays in the app's process: `mcp.format`, `cli.format` and `readOnlyWhen`, which are functions. So the remote's text answers are the messages, and the CLI asks a person before a destructive dry run. The app's `allow` sees the caller `http`. A read-only call sends `whocalls-read-only: 1`, which the HTTP handler honours on any request, since it can only narrow what the context allows.
+
 ## The check
 
 `checkInterfaces` compares the registry with what each interface serves, in both directions. Put it in a test. Each adapter has a `surface()` that lists what it serves, without running anything:
@@ -722,9 +836,8 @@ export const { problems } = checkInterfaces(registry, {
     { command: ["flags", "set"], operation: "flags.set" },
     { command: ["cache", "clear"], operation: "cache.clear" },
   ]),
-  // The body of `GET /operations`.
+  // The operations in the body of `GET /operations`.
   http: httpSurface({
-    name: "flags",
     operations: [
       route("flags.find", "read"),
       route("flags.set", "write"),

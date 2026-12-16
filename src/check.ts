@@ -290,8 +290,8 @@ export function cliSurface(commands: CliCommand[]): SurfaceEntry[] {
   }));
 }
 
-/** Entries from the manifest at `GET <base>`. */
-export function httpSurface(manifest: HttpManifest): SurfaceEntry[] {
+/** Entries from the manifest at `GET <base>`. Only `operations` is read, so a hand-written interface needs no other field. */
+export function httpSurface(manifest: Pick<HttpManifest, "operations">): SurfaceEntry[] {
   return manifest.operations.map(({ name }) => ({ id: name, operations: [name] }));
 }
 

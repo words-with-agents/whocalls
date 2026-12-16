@@ -44,6 +44,10 @@
       "types": "./dist/client.d.mts",
       "default": "./dist/client.mjs"
     },
+    "./remote": {
+      "types": "./dist/remote.d.mts",
+      "default": "./dist/remote.mjs"
+    },
     "./cli": {
       "types": "./dist/cli.d.mts",
       "default": "./dist/cli.mjs"

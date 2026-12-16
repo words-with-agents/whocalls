@@ -5,6 +5,7 @@ import {
   HostFailure,
   hostStep,
   jsonSchemaOf,
+  READ_ONLY_HEADER,
   refusal,
   type HostContext,
 } from "./adapter.ts";
@@ -65,7 +66,10 @@ export function createHttpHandler<App>(
       request.headers.get(CALLER_HEADER) === "ui" && registry.options.callers.includes("ui")
         ? "ui"
         : "http";
-    return callContext(await options.context(request), caller, request.signal);
+    const ctx = callContext(await options.context(request), caller, request.signal);
+    // A remote registry forwards its caller's read-only mode; a request can only narrow its own rights.
+    if (request.headers.get(READ_ONLY_HEADER) === "1") ctx.readOnly = true;
+    return ctx;
   }
 
   async function manifest(request: Request): Promise<Response> {
@@ -77,6 +81,7 @@ export function createHttpHandler<App>(
     const [listed, denied] = found;
     const body: HttpManifest = {
       name: registry.options.name,
+      version: registry.options.version,
       operations: listed.map(manifestEntry),
       denied: denied.map(({ operation, needs }) => ({ ...manifestEntry(operation), needs })),
     };
@@ -157,13 +162,30 @@ export function createHttpHandler<App>(
   };
 }
 
+/** The definition without its functions. JSON leaves out the fields the definition leaves unset. */
 function manifestEntry(op: Operation<never>): HttpManifestOperation {
+  const { mcp, cli } = op;
   return {
     name: op.name,
     kind: op.kind,
     summary: op.summary,
     description: op.description,
     inputSchema: jsonSchemaOf(op),
+    idempotent: op.idempotent,
+    additive: op.additive,
+    openWorld: op.openWorld,
+    longRunning: op.longRunning,
+    approval: op.approval === undefined ? undefined : true,
+    mcp:
+      mcp === undefined
+        ? undefined
+        : "tool" in mcp
+          ? { tool: mcp.tool, title: mcp.title }
+          : "via" in mcp
+            ? { via: mcp.via }
+            : { catalog: true },
+    cli: cli && { command: cli.command, positional: cli.positional, default: cli.default },
+    exclude: op.exclude,
   };
 }
 

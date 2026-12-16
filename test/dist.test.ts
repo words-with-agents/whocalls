@@ -32,12 +32,16 @@ describe("dist", () => {
     ]);
   });
 
-  it.each(["whocalls/mcp", "whocalls/http", "whocalls/client", "whocalls/cli", "whocalls/vite"])(
-    "loads %s",
-    async (subpath) => {
-      await expect(import(subpath)).resolves.toBeDefined();
-    },
-  );
+  it.each([
+    "whocalls/mcp",
+    "whocalls/http",
+    "whocalls/client",
+    "whocalls/remote",
+    "whocalls/cli",
+    "whocalls/vite",
+  ])("loads %s", async (subpath) => {
+    await expect(import(subpath)).resolves.toBeDefined();
+  });
 
   it("prints the matrix of a registry module with the whocalls binary", async () => {
     // A hand-written Standard Schema keeps the fixture free of a schema library.

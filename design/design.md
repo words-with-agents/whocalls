@@ -23,7 +23,7 @@ This file is the contract. Code, tests and README follow it. A change to behavio
 - Input schemas: any [Standard Schema](https://standardschema.dev) that also implements Standard JSON Schema (valibot, zod, arktype). The two interfaces are copied into `src/standard-schema.ts` as types, as the spec allows, so there is no dependency.
 - MCP: implemented here over JSON-RPC 2.0. No SDK.
 - Failures follow the shape of a [nostics](https://github.com/vercel-labs/nostics) diagnostic (`code`, `why`, `fix`, `docs`) by shape, with no dependency, so `readerly/nostics` formats them.
-- Web platform only in the core, `mcp`, `http` and `client` (`Request`, `Response`, `crypto.subtle`, `AbortSignal`), so they run on Node, Workers and the browser. `cli`, `bin` and `vite` use Node.
+- Web platform only in the core, `mcp`, `http`, `client` and `remote` (`Request`, `Response`, `crypto.subtle`, `AbortSignal`), so they run on Node, Workers and the browser. `cli`, `bin` and `vite` use Node.
 
 ## Modules
 
@@ -33,6 +33,7 @@ This file is the contract. Code, tests and README follow it. A change to behavio
 | `whocalls/mcp` | `src/mcp.ts` | `createMcpServer`, and `toolOf` and `toolHints` for a hand-written server |
 | `whocalls/http` | `src/http.ts` | `createHttpHandler` |
 | `whocalls/client` | `src/client.ts` | `createClient` |
+| `whocalls/remote` | `src/remote.ts` | `createRemoteRegistry`, `fetchManifest` |
 | `whocalls/cli` | `src/cli.ts` | `createCli` |
 | `whocalls/check` | `src/check.ts` | `checkInterfaces`, `checkBoundary`, the surface helpers |
 | `whocalls/vite` | `src/vite.ts` | `scanClientCalls`, `whocallsUi` Vite plugin |
@@ -281,7 +282,8 @@ createHttpHandler(registry, {
 - An empty body is the input `{}`, as on MCP and the CLI.
 - A browser request whose `Origin` is neither the handler's own nor in `origins` gets 403 `WHOCALLS_FORBIDDEN_ORIGIN`, on every method; a request without one passes. Together with the JSON content type, which a form or a no-cors fetch cannot send, this keeps another site from calling operations with a signed-in person's cookies.
 - The adapter's own failures use the same `Result` shape: 400 `WHOCALLS_INVALID_JSON` for a body that is not JSON, 415 `WHOCALLS_UNSUPPORTED_MEDIA_TYPE` for a `POST` without `content-type: application/json`, 413 `WHOCALLS_BODY_TOO_LARGE` when `content-length` says more than `maxBytes`, before reading, or when the body passes it while being read, which cancels the stream, 500 `WHOCALLS_HOST_FAILED`, 405 `WHOCALLS_METHOD_NOT_ALLOWED` with an `Allow` header (`POST` on an operation route, `GET` on the base), 404 `WHOCALLS_UNKNOWN_ROUTE` for a path outside `<base>`.
-- `GET <base>` returns the `HttpManifest`: `registry.list(ctx)` for the request's context, so the manifest and `POST` agree on what the caller may use. Each entry has kind, summary, description and the input's JSON Schema (`draft-2020-12`). `denied` has the entries of `registry.denied(ctx)`, each with `needs`.
+- `GET <base>` returns the `HttpManifest`: `registry.list(ctx)` for the request's context, so the manifest and `POST` agree on what the caller may use. The manifest has the registry's `name` and `version`. Each entry has kind, summary, description, the input's JSON Schema (`draft-2020-12`) and the definition's `idempotent`, `additive`, `openWorld`, `longRunning`, `mcp` and `cli` (without `format`) and `exclude` when set, and `approval: true` when `approval` is set, so another process can serve the operation. `denied` has the entries of `registry.denied(ctx)`, each with `needs`.
+- A request with `whocalls-read-only: 1` is read-only, whatever the context says; it can only narrow, so any request may send it.
 - The caller is `http`, or `ui` when the request has `whocalls-caller: ui` and the registry serves `"ui"`. Any other value is `http`. There is no option to choose the caller from the request.
 - `surface()` has one entry per operation not excluded for `http`.
 
@@ -297,6 +299,26 @@ await client.call("flags.set", input);
 ```
 
 The client is a `Proxy`: property access builds the dotted name and a call posts to `<baseUrl>/<name>`. A segment with a hyphen is a property in brackets, `client["app-env"].set(input)`, and the route is the name as it is, `<baseUrl>/app-env.set`. There is no camelCase alias such as `client.appEnv.set`: a name has one spelling in the CLI, the routes, the client and the scan, so a search for it finds every use. `caller: "ui"` sends `whocalls-caller: ui`. `fetch` defaults to the global one and `headers` are sent on every call; a function runs before each call, for a token that rotates. It returns the server's `Result` for every status and throws only when `fetch` does or the body is not JSON. Types come from the registry type only (`OperationName`, `OperationInput`, `OperationOutput`), so a UI imports the registry as a type and ships none of its code. `call` and `then` are reserved: an operation whose first segment is `call` is reachable only through `client.call(name, input)`, and `then` is undefined on the client and on every branch, so `await` and an async function that returns the client do not take it for a promise.
+
+## Remote registries
+
+```ts
+fetchManifest({ baseUrl, fetch?, headers?: Headers | Record<string, string> }): Promise<HttpManifest>;
+createRemoteRegistry<App = undefined>({
+  manifest: HttpManifest,
+  baseUrl: string,
+  callers: Caller[], // the interfaces this process serves
+  fetch?: typeof fetch,
+  headers?(request: { ctx: CallContext<App>; call?: { operation; input; inputHash } }): Headers | Record<string, string> | Promise<...>,
+  timeoutMs?: number, // 30000
+}): Registry<App>;
+```
+
+- `operations` are the manifest's `operations` and `denied`, as definitions the adapters serve: the fields the manifest carries, an input whose JSON Schema is the manifest's and whose `validate` passes the value on, `approval: "person"` for `approval: true`, and a `run` that throws, since nothing runs here. `options` is the manifest's name and version and the given `callers`. No definition rule runs here; the app's registry checked them.
+- `call` answers an unknown name with `WHOCALLS_UNKNOWN_OPERATION` and an operation excluded for `ctx.caller`, `via` included, with `WHOCALLS_EXCLUDED`, without a request, since the app sees the caller `http`. Otherwise it posts the input as it is to `<base>/<name>` with `headers({ ctx, call })`, `whocalls-read-only: 1` when `ctx.readOnly`, and `ctx.signal` joined with `timeoutMs`, which a `longRunning` operation skips. A body that is a `Result` is returned as it is, whatever the status. A fetch that throws gives `WHOCALLS_REMOTE_FAILED`, or `WHOCALLS_TIMEOUT` past the limit; a body that is not a `Result` gives `WHOCALLS_REMOTE_FAILED` with the response's status, or 502 for a 2xx or 3xx. These are `changed: "unknown"` for a write, since the request may have reached the handler.
+- `call.inputHash` is `inputHash` over the input as sent, so a proof signed over it matches the app's `ApprovalRequest` when validation keeps the input as it is. `confirmedByPerson` is never sent: the `headers` function turns it into a proof the app's `approval.check` verifies.
+- `list` and `denied` read `GET <base>` with `headers({ ctx })` for each call and keep the entries this process has an operation for and serves to `ctx.caller`. A manifest read that is not 2xx throws, which the adapters treat as a throwing host.
+- The functions of a definition stay in the app: `mcp.format`, `cli.format`, `readOnlyWhen`, `allow`, `approval`, `report` and `run`.
 
 ## CLI
 
