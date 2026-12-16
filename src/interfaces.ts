@@ -1,0 +1,58 @@
+// What each interface serves, in the shapes the adapters produce and the check reads.
+import type { Kind } from "./operation.ts";
+
+/** Tools the MCP server adds when a listed operation is `catalog: true`. */
+export const CATALOG_TOOLS = {
+  search: "search_operations",
+  describe: "describe_operation",
+  runRead: "run_read_operation",
+  runWrite: "run_write_operation",
+} as const;
+
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+/** A tool as `tools/list` returns it. */
+export interface McpTool {
+  name: string;
+  title?: string;
+  description?: string;
+  inputSchema: {
+    type: "object";
+    properties?: Record<string, Record<string, unknown>>;
+    required?: string[];
+    [key: string]: unknown;
+  };
+  outputSchema?: { type: "object"; [key: string]: unknown };
+  annotations?: McpToolAnnotations;
+  _meta?: Record<string, unknown>;
+}
+
+/** A CLI command and the operation it runs, as `cli.commands()` returns them. */
+export interface CliCommand {
+  command: string[];
+  operation: string;
+}
+
+/** What `GET <base>` returns: the operations this caller may use. */
+export interface HttpManifest {
+  name: string;
+  operations: HttpManifestOperation[];
+}
+
+export interface HttpManifestOperation {
+  name: string;
+  kind: Kind;
+  summary: string;
+  description: string;
+  /** Standard JSON Schema of the input, target `draft-2020-12`. */
+  inputSchema: Record<string, unknown>;
+}
+
+/** What `scanClientCalls` returns: per file, the operations it calls through the typed client. Files with no call are left out. */
+export type ClientScan = Record<string, string[]>;

@@ -265,12 +265,23 @@ createCli(registry, {
 ```ts
 checkInterfaces(registry, surfaces: Partial<Record<Caller, SurfaceEntry[]>>, options?): { problems: Problem[]; matrix: string };
 
-type SurfaceEntry =
-  | { id: string; operations: string[] } // a tool, a command, a route or a UI action, and what it reaches
-  | { id: string; only: string };        // lives on this interface alone, with the reason
+type SurfaceEntry = (
+  | { operations: string[] } // a tool, a command, a route or a UI action, and what it reaches
+  | { only: string }         // lives on this interface alone, with the reason
+) & { id: string; tool?: McpTool }; // `tool`: the MCP tool behind the entry, for the shape checks
+
+interface Problem {
+  code: string;
+  severity: "error" | "warning";
+  caller: Caller; // the adapter's name for checkBoundary
+  operation?: string;
+  entry?: string;
+  why: string;
+  fix: string;
+}
 ```
 
-Surface helpers turn what an interface serves into entries: `mcpSurface(registry, tools)` from a `tools/list` result, `cliSurface(cli.commands())`, `httpSurface(manifest)` from `GET <base>`, `uiSurface(scan)` from `scanClientCalls`.
+Surface helpers turn what an interface serves into entries: `mcpSurface(registry, tools)` from a `tools/list` result, `cliSurface(cli.commands())`, `httpSurface(manifest)` from `GET <base>`, `uiSurface(scan)` from `scanClientCalls`. `mcpSurface` makes the reachability rules below concrete: a tool reaches its operation and every operation whose `via` names it, `run_read_operation` and `run_write_operation` reach the catalog operations of their kind, and `search_operations` and `describe_operation` are `only` entries. `uiSurface` makes one action per file, since the scan cannot tell actions in one file apart. The input shapes (`McpTool`, `CliCommand`, `HttpManifest`, `ClientScan`) live in `src/interfaces.ts` so the adapters produce exactly what the check reads.
 
 Problems, each with a `code`, the operation or entry it names and a `fix`:
 
@@ -279,10 +290,10 @@ Problems, each with a `code`, the operation or entry it names and a `fix`:
 - `UNKNOWN_ENTRY`: an interface serves a tool, command, route or action that maps to no operation and has no `only` reason.
 - `UNKNOWN_OPERATION`: an entry names an operation the registry does not have.
 - `NO_SURFACE`: the registry serves a caller and the check received no surface for it.
-- `MULTI_OPERATION_ACTION` (warning): a UI action reaches several operations, which suggests a missing job.
-- MCP shape: hints that disagree with the kind, an input property without a description, more than 30 tools. `options.mcpToolList` takes a function such as is-mcp-ok's tool list check and adds its findings.
+- `MULTI_OPERATION_ACTION` (warning): a UI action reaches several write or destructive operations, which suggests a missing job. Reads beside one write are a page showing what it changes.
+- MCP shape: `MCP_HINT_MISMATCH` for hints that disagree with the kind or `idempotent`, read with the specification's defaults (`destructiveHint` true when absent); `MCP_UNDESCRIBED_PROPERTY` (warning) for a top-level input property without a description; `MCP_TOO_MANY_TOOLS` (warning) past 30 tools. `options.mcpToolList` takes a function such as is-mcp-ok's `checkMcpToolList` and adds its error and warn findings with their own codes; info findings are dropped.
 
-`checkBoundary(registry, adapters, { denied, operations? })` calls each write and destructive operation through each given adapter in memory with the `denied` context and with no approval grant, and reports any call whose handler ran.
+`checkBoundary(registry, adapters, { denied, operations? })` calls each write and destructive operation through each given adapter in memory with the `denied` context and with no approval grant, and reports any call whose handler ran as `HANDLER_RAN`. An adapter is `{ name, call(operation, input, ctx) => Promise<Result> }`, where `ctx` lacks `caller` because the adapter sets it. `operations` maps an operation name to a valid input, so the call gets past validation to `allow`; others get `{}`, and a call that still fails validation is `NOT_REACHED` (warning). For the duration it swaps each handler for a probe that records and throws, and `approval.check` for one that refuses, then restores both, so nothing is written.
 
 ## Vite
 

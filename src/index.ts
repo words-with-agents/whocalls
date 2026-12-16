@@ -25,4 +25,4 @@ export {
   type RegistryOptions,
 } from "./registry.ts";
 export { formatMatrix } from "./matrix.ts";
-export type { StandardJSONSchemaV1, StandardSchemaV1 } from "./standard-schema.ts";
+export type { StandardJSONSchemaV1, StandardSchemaV1, StandardTypedV1 } from "./standard-schema.ts";

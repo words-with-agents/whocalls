@@ -1,3 +1,4 @@
+import { CATALOG_TOOLS } from "./interfaces.ts";
 import {
   OperationDefinitionError,
   OperationError,
@@ -273,7 +274,7 @@ export function createRegistry<const Ops extends readonly Operation[]>(
 }
 
 /** Why `caller` cannot call `op` directly, or `undefined` when it can. */
-export function exclusionOf(op: Operation<never>, caller: Caller): string | undefined {
+function exclusionOf(op: Operation<never>, caller: Caller): string | undefined {
   const reason = op.exclude?.[caller];
   if (reason !== undefined) return reason;
   if (caller === "mcp" && op.mcp && "via" in op.mcp) {
@@ -344,13 +345,7 @@ function distance(a: string, b: string): number {
 const NAME = /^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+$/;
 const SNAKE_CASE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
 const STRENGTH: Record<Kind, number> = { read: 0, write: 1, destructive: 2 };
-/** Tools the MCP server adds when an operation is `catalog: true`. */
-export const CATALOG_TOOLS: readonly string[] = [
-  "search_operations",
-  "describe_operation",
-  "run_read_operation",
-  "run_write_operation",
-];
+const CATALOG_TOOL_NAMES = new Set<string>(Object.values(CATALOG_TOOLS));
 
 function assertDefinitions(
   operations: readonly Operation<never>[],
@@ -404,7 +399,7 @@ function assertDefinitions(
         const tool = op.mcp.tool;
         if (!SNAKE_CASE.test(tool))
           fail(`mcp.tool "${tool}" is not snake case, such as "set_flag".`);
-        if (CATALOG_TOOLS.includes(tool)) fail(`mcp.tool "${tool}" is a catalog tool name.`);
+        if (CATALOG_TOOL_NAMES.has(tool)) fail(`mcp.tool "${tool}" is a catalog tool name.`);
         const owner = tools.get(tool);
         if (owner) fail(`mcp.tool "${tool}" is already the tool of ${owner}.`);
         tools.set(tool, op.name);
