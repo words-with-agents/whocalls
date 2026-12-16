@@ -221,6 +221,8 @@ interface Failure {
   needs?: string;
   approvalUrl?: string;
   issues?: { path: string; message: string }[];
+  /** The HTTP status for a handler's own code, set through `OperationError`; 400 to 599, else the constructor throws a `RangeError`. */
+  status?: number;
 }
 ```
 
@@ -273,7 +275,7 @@ createHttpHandler(registry, {
 ```
 
 - `POST <base>/<name>` with the input as a JSON body and `content-type: application/json` runs `registry.call` and returns the `Result` as JSON, always, including for failures the adapter itself makes. The adapter checks no permission and never sets `confirmedByPerson`: approval comes from the registry's `approval.check`, never from the input or the request.
-- Status by failure code: 200 ok, 400 `WHOCALLS_INVALID_INPUT`, 403 `WHOCALLS_NOT_ALLOWED` and `WHOCALLS_READ_ONLY`, 404 `WHOCALLS_UNKNOWN_OPERATION` and `WHOCALLS_EXCLUDED`, 409 `WHOCALLS_APPROVAL_REQUIRED`, 504 `WHOCALLS_TIMEOUT`, 500 every other failure, including a handler's own code.
+- Status by failure code: 200 ok, 400 `WHOCALLS_INVALID_INPUT`, 403 `WHOCALLS_NOT_ALLOWED` and `WHOCALLS_READ_ONLY`, 404 `WHOCALLS_UNKNOWN_OPERATION` and `WHOCALLS_EXCLUDED`, 409 `WHOCALLS_APPROVAL_REQUIRED`, 504 `WHOCALLS_TIMEOUT`. A handler's own code gets the `status` its `OperationError` set, else 500, as does every other failure. The CLI exit code and the MCP result do not read `status`: a handler's code is exit code 1 and an `isError` result either way.
 - An empty body is the input `{}`, as on MCP and the CLI.
 - A browser request whose `Origin` is neither the handler's own nor in `origins` gets 403 `WHOCALLS_FORBIDDEN_ORIGIN`, on every method; a request without one passes. Together with the JSON content type, which a form or a no-cors fetch cannot send, this keeps another site from calling operations with a signed-in person's cookies.
 - The adapter's own failures use the same `Result` shape: 400 `WHOCALLS_INVALID_JSON` for a body that is not JSON, 415 `WHOCALLS_UNSUPPORTED_MEDIA_TYPE` for a `POST` without `content-type: application/json`, 413 `WHOCALLS_BODY_TOO_LARGE` when `content-length` says more than `maxBytes`, before reading, or when the body passes it while being read, which cancels the stream, 500 `WHOCALLS_HOST_FAILED`, 405 `WHOCALLS_METHOD_NOT_ALLOWED` with an `Allow` header (`POST` on an operation route, `GET` on the base), 404 `WHOCALLS_UNKNOWN_ROUTE` for a path outside `<base>`.

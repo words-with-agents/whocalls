@@ -76,6 +76,7 @@ export const setFlag = operation({
         code: "FLAG_NOT_FOUND",
         why: `There is no flag "${input.flag}" in ${input.environment}.`,
         fix: "Find the flag's name with flags.find.",
+        status: 404,
         changed: "no",
       });
     }
@@ -479,7 +480,8 @@ export const listed = (
   "failure": {
     "code": "FLAG_NOT_FOUND",
     "why": "There is no flag \"nope\" in staging.",
-    "fix": "Find the flag's name with flags.find."
+    "fix": "Find the flag's name with flags.find.",
+    "status": 404
   }
 }
 ```
@@ -498,7 +500,7 @@ A failure has a `code`, a `why` and, when there is one, a `fix`, in the shape of
 | `WHOCALLS_FAILED`            | 500         | 1             | The handler threw something that is not an `OperationError`.                                                      |
 | `WHOCALLS_HOST_FAILED`       | 500         | 1             | Your `context`, `allow` or `approval.check` threw. The error's message is not shown, because it may hold a token. |
 
-A handler's own code gets 500 over HTTP and exit code 1. On the CLI, a name that matches no command is a usage error with `WHOCALLS_USAGE` and exit code 2, which is why the first two rows are 2.
+A handler's own code gets exit code 1, and over HTTP the `status` its `OperationError` sets, as 404 for `FLAG_NOT_FOUND` above, or 500 without one. On the CLI, a name that matches no command is a usage error with `WHOCALLS_USAGE` and exit code 2, which is why the first two rows are 2.
 
 The HTTP adapter adds failures of its own, in the same shape: 400 `WHOCALLS_INVALID_JSON`, 403 `WHOCALLS_FORBIDDEN_ORIGIN`, 404 `WHOCALLS_UNKNOWN_ROUTE`, 405 `WHOCALLS_METHOD_NOT_ALLOWED`, 413 `WHOCALLS_BODY_TOO_LARGE` and 415 `WHOCALLS_UNSUPPORTED_MEDIA_TYPE`.
 

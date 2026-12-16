@@ -54,10 +54,10 @@ describe("POST <base>/<operation>", () => {
     ["an unknown operation", "flags.sett", {}, 404, "WHOCALLS_UNKNOWN_OPERATION"],
     ["an agent refused by allow", "keys.rotate", {}, 403, "WHOCALLS_NOT_ALLOWED"],
     [
-      "a failed handler",
+      "a handler's own failure, with the status it set",
       "flags.set",
       { environment: "staging", flag: "nope", state: "on" },
-      500,
+      404,
       "FLAG_NOT_FOUND",
     ],
     [

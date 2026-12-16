@@ -287,6 +287,15 @@ describe("tools/call", () => {
     });
   });
 
+  it("returns a handler's failure as a tool error, whatever its HTTP status", async () => {
+    const { server } = setup();
+    const result = await call(server, "set_flag", { ...staging, flag: "nope", state: "on" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe(
+      'FLAG_NOT_FOUND: There is no flag "nope" in staging.\nfix: Find the flag\'s name with flags.find.\nchanged: no',
+    );
+  });
+
   it("returns invalid input as a tool error the model can correct", async () => {
     const { server } = setup();
     const result = await call(server, "set_flag", { environment: "dev" });

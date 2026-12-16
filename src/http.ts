@@ -117,7 +117,10 @@ export function createHttpHandler<App>(
       registry.call(name, input, await contextOf(request)),
     );
     const result = called instanceof HostFailure ? called.result : called;
-    return respond(result, result.ok ? 200 : (STATUS[result.failure.code] ?? 500));
+    return respond(
+      result,
+      result.ok ? 200 : (result.failure.status ?? STATUS[result.failure.code] ?? 500),
+    );
   }
 
   return {

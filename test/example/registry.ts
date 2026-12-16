@@ -75,6 +75,7 @@ const setFlag = operation({
         code: "FLAG_NOT_FOUND",
         why: `There is no flag "${input.flag}" in ${input.environment}.`,
         fix: "Find the flag's name with flags.find.",
+        status: 404,
         changed: "no",
       });
     }

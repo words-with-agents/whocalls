@@ -312,7 +312,7 @@ describe("running commands", () => {
     });
   });
 
-  it("fails with exit code 1 on a handler's failure", async () => {
+  it("fails with exit code 1 on a handler's failure, whatever its HTTP status", async () => {
     const cli = harness({ tty: true });
     expect(
       await cli.run("flags", "set", "--environment", "staging", "--flag", "nope", "--state", "on"),

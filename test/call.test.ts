@@ -380,7 +380,23 @@ describe("running handlers", () => {
     const notFound = failure(
       await registry.call("flags.set", { ...staging, flag: "nope" }, operator()),
     );
-    expect(notFound).toMatchObject({ changed: "no", failure: { code: "FLAG_NOT_FOUND" } });
+    expect(notFound).toMatchObject({
+      changed: "no",
+      failure: { code: "FLAG_NOT_FOUND", status: 404 },
+    });
+  });
+
+  it("takes an HTTP error status on an OperationError, and nothing else", () => {
+    expect(new OperationError({ code: "GONE", why: "It is gone.", status: 410 }).failure).toEqual({
+      code: "GONE",
+      why: "It is gone.",
+      status: 410,
+    });
+    for (const status of [200, 302, 600, 404.5]) {
+      expect(() => new OperationError({ code: "GONE", why: "It is gone.", status })).toThrow(
+        `OperationError status ${status} is not an HTTP error status, 400 to 599.`,
+      );
+    }
   });
 });
 

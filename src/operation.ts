@@ -35,6 +35,8 @@ export interface Failure {
   needs?: string;
   approvalUrl?: string;
   issues?: { path: string; message: string }[];
+  /** The HTTP status for a handler's own code, such as 404 for something that does not exist. Codes whocalls makes have theirs. */
+  status?: number;
 }
 
 export type Result<Output = unknown> =
@@ -159,6 +161,13 @@ export class OperationError extends Error {
 
   constructor(init: Failure & { changed?: "no" }) {
     super(init.why);
+    const { status } = init;
+    // A status outside 4xx and 5xx would tell an HTTP client that a failed call succeeded.
+    if (status !== undefined && !(Number.isInteger(status) && status >= 400 && status <= 599)) {
+      throw new RangeError(
+        `OperationError status ${status} is not an HTTP error status, 400 to 599.`,
+      );
+    }
     this.name = "OperationError";
     const { changed, ...failure } = init;
     this.failure = failure;
