@@ -37,6 +37,8 @@ export interface Failure {
   issues?: { path: string; message: string }[];
   /** The HTTP status for a handler's own code, such as 404 for something that does not exist. Codes whocalls makes have theirs. */
   status?: number;
+  /** What a caller needs to act on the failure beyond the text, such as who holds a lock. A JSON object. */
+  details?: Record<string, unknown>;
 }
 
 export type Result<Output = unknown> =
@@ -55,6 +57,11 @@ export type Result<Output = unknown> =
       failure: Failure;
       durationMs: number;
     };
+
+/** The `Result` of an operation of this kind: a write or destructive one has a `report`, so its success has a message. */
+export type ResultOf<Output, K> = [K] extends ["write" | "destructive"]
+  ? Result<Output> & ({ ok: true; message: string } | { ok: false })
+  : Result<Output>;
 
 /** What `allow` answers: `true`, or what the caller lacks. */
 export type Verdict = true | { needs: string };
@@ -148,14 +155,29 @@ export interface Operation<
   summary: string;
 }
 
+// A tool in the definition stays known to `toolOf`, which would otherwise return `McpTool | undefined`.
+// Only `tool` is inferred: a `format` needs `Output` for its context, so the whole entry cannot be.
+type Declared<Tool extends string> = [Tool] extends [never]
+  ? unknown
+  : // A `string` is a definition spread from an operation whose entry may be any of the three.
+    string extends Tool
+    ? unknown
+    : { mcp: { tool: string; title: string } };
+
 export function defineOperation<App = unknown>(): <
   const Name extends string,
+  const K extends Kind,
   Input,
   Output,
   Accepts = Input,
+  const Tool extends string = never,
 >(
-  definition: OperationDefinition<App, Input, Output, Accepts> & { name: Name },
-) => Operation<App, Input, Output, Name, Accepts> {
+  definition: OperationDefinition<App, Input, Output, Accepts> & {
+    name: Name;
+    kind: K;
+    mcp?: { tool?: Tool };
+  } & Declared<Tool>,
+) => Operation<App, Input, Output, Name, Accepts> & { kind: K } & Declared<Tool> {
   return (definition) => ({
     ...definition,
     summary: definition.summary ?? firstSentence(definition.description),

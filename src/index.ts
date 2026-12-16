@@ -12,6 +12,7 @@ export {
   type Operation,
   type OperationDefinition,
   type Result,
+  type ResultOf,
   type RunContext,
   type Verdict,
 } from "./operation.ts";

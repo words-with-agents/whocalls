@@ -14,6 +14,7 @@ import {
   type OperationName,
   type OperationOutput,
   type Result,
+  type ResultOf,
 } from "../src/index.ts";
 import { createApp, type App, type Flag } from "./example/app.ts";
 import { grantKey, operations, registry } from "./example/registry.ts";
@@ -590,9 +591,9 @@ describe("types", () => {
 describe("registry.call by name", () => {
   it("checks the input and types the output of a literal name", async () => {
     const result = await registry.call("flags.set", staging, operator());
-    expectTypeOf(result).toEqualTypeOf<Result<Flag>>();
+    expectTypeOf(result).toEqualTypeOf<ResultOf<Flag, "write">>();
     expectTypeOf(await registry.call("keys.rotate", {}, operator())).toEqualTypeOf<
-      Result<{ version: number }>
+      ResultOf<{ version: number }, "destructive">
     >();
     // @ts-expect-error `mars` is not an environment
     await registry.call("flags.set", { environment: "mars" }, operator());

@@ -86,7 +86,11 @@ export function mcpOutputSchema(
           changed: { enum: ["no", "unknown"] },
           failure: {
             type: "object",
-            properties: { code: { type: "string" }, why: { type: "string" } },
+            properties: {
+              code: { type: "string" },
+              why: { type: "string" },
+              details: { type: "object" },
+            },
             required: ["code", "why"],
           },
         },

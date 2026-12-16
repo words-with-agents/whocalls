@@ -2,7 +2,7 @@ import { client } from "../client.ts";
 
 export async function turnOff(flag: string): Promise<string> {
   const result = await client.flags.set({ environment: "staging", flag, state: "off" });
-  return result.ok ? (result.message ?? "") : result.failure.why;
+  return result.ok ? result.message : result.failure.why;
 }
 
 export async function listFlags(): Promise<string[]> {

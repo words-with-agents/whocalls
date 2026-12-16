@@ -536,6 +536,8 @@ export function createMcpServer<App>(
  * The tool `createMcpServer` lists for `op`, or `undefined` when it has no tool of its own. A
  * hand-written server that serves it passes the check's shape rules.
  */
+export function toolOf(op: Operation<never> & { mcp: { tool: string } }): McpTool;
+export function toolOf(op: Operation<never>): McpTool | undefined;
 export function toolOf(op: Operation<never>): McpTool | undefined {
   if (!op.mcp || !("tool" in op.mcp)) return undefined;
   const { tool, title } = op.mcp;

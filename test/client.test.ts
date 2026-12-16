@@ -1,7 +1,7 @@
 import { describe, expect, expectTypeOf, it } from "vite-plus/test";
 import { createClient } from "../src/client.ts";
 import { createHttpHandler } from "../src/http.ts";
-import { createRegistry, type CallEvent, type Result } from "../src/index.ts";
+import { createRegistry, type CallEvent, type Result, type ResultOf } from "../src/index.ts";
 import { createApp } from "./example/app.ts";
 import type { Flag } from "./example/app.ts";
 import { operations, registry } from "./example/registry.ts";
@@ -37,7 +37,7 @@ describe("createClient", () => {
     expect(result).toMatchObject({ ok: true, operation: "flags.set", changed: "yes" });
     expect(seen.at(-1)?.method).toBe("POST");
     expect(new URL(seen.at(-1)?.url ?? "").pathname).toBe("/operations/flags.set");
-    expectTypeOf(result).toEqualTypeOf<Result<Flag>>();
+    expectTypeOf(result).toEqualTypeOf<ResultOf<Flag, "write">>();
   });
 
   it("returns a failure as a Result, not a throw", async () => {

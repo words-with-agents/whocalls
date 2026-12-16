@@ -287,7 +287,7 @@ import { client } from "../client.ts";
 
 export async function turnOff(flag: string): Promise<string> {
   const result = await client.flags.set({ environment: "staging", flag, state: "off" });
-  return result.ok ? (result.message ?? "") : result.failure.why;
+  return result.ok ? result.message : result.failure.why;
 }
 
 export async function listFlags(): Promise<string[]> {
@@ -439,6 +439,8 @@ interface Failure {
   needs?: string;
   approvalUrl?: string;
   issues?: { path: string; message: string }[];
+  status?: number;
+  details?: Record<string, unknown>;
 }
 ```
 
@@ -448,7 +450,7 @@ interface Failure {
 - `"no"`: a read, a dry run, a handler that returned `unchanged(output, message)`, or a failure before the handler started.
 - `"unknown"`: a write or destructive handler threw or timed out after it started. Check before you run it again. A handler that knows nothing changed throws an `OperationError` with `changed: "no"`.
 
-A write or destructive operation needs a `report`, one sentence that becomes the `message`; without one, `createRegistry` throws and shows a report to add. These are the examples above, run (`durationMs` left out):
+A write or destructive operation needs a `report`, one sentence that becomes the `message`, so `message` is typed as `string` on its success when you call it by literal name or through the typed client; without one, `createRegistry` throws and shows a report to add. These are the examples above, run (`durationMs` left out):
 
 <!-- example: calls.ts -->
 
@@ -543,6 +545,8 @@ A failure has a `code`, a `why` and, when there is one, a `fix`, in the shape of
 | `WHOCALLS_TIMEOUT`           | 504         | 1             | The handler passed its `timeoutMs`, or the registry's.                                                            |
 | `WHOCALLS_FAILED`            | 500         | 1             | The handler threw something that is not an `OperationError`.                                                      |
 | `WHOCALLS_HOST_FAILED`       | 500         | 1             | Your `context`, `allow` or `approval.check` threw. The error's message is not shown, because it may hold a token. |
+
+When a caller has to act on a failure in code, such as show who holds a lock, the handler adds `details`, a JSON object: `new OperationError({ code, why, details: { holder } })`. It arrives as `result.failure.details` through every interface, the CLI's `--json` included. The CLI leaves it out of what a person reads.
 
 A handler's own code gets exit code 1, and over HTTP the `status` its `OperationError` sets, as 404 for `FLAG_NOT_FOUND` above, or 500 without one. On the CLI, a name that matches no command is a usage error with `WHOCALLS_USAGE` and exit code 2, which is why the first two rows are 2.
 
@@ -896,7 +900,7 @@ export const { problems } = checkInterfaces(registry, {
 
 An entry that lives on one interface only, such as a tool that reaches no operation, says why with `{ id, only: reason }`.
 
-To build the tools of a server written by hand, `toolOf(operation)` from `whocalls/mcp` returns the tool `createMcpServer` lists for it, with its name, title, description, input schema and hints, and `toolHints(operation)` the hints alone. Tools built from them pass the shape rules of the check.
+To build the tools of a server written by hand, `toolOf(operation)` from `whocalls/mcp` returns the tool `createMcpServer` lists for it, with its name, title, description, input schema and hints (`undefined` only for an operation that does not declare `mcp.tool`), and `toolHints(operation)` the hints alone. Tools built from them pass the shape rules of the check.
 
 ## What the UI calls
 

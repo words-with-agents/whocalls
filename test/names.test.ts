@@ -8,7 +8,7 @@ import { describe, expect, expectTypeOf, it } from "vite-plus/test";
 import { createCli } from "../src/cli.ts";
 import { createClient } from "../src/client.ts";
 import { createHttpHandler } from "../src/http.ts";
-import { createRegistry, defineOperation, type Result } from "../src/index.ts";
+import { createRegistry, defineOperation, type ResultOf } from "../src/index.ts";
 import { scanClientCalls } from "../src/vite.ts";
 
 const operation = defineOperation<{ env: Map<string, string> }>();
@@ -84,7 +84,7 @@ describe("kebab-case names", () => {
     expect(result).toMatchObject({ ok: true, message: "Set REGION." });
     expect(await client.queue["jobs-retry"]({})).toMatchObject({ ok: true });
     expect(seen).toEqual(["/operations/app-env.set", "/operations/queue.jobs-retry"]);
-    expectTypeOf(result).toEqualTypeOf<Result<{ key: string }>>();
+    expectTypeOf(result).toEqualTypeOf<ResultOf<{ key: string }, "write">>();
     const never = () => {
       // @ts-expect-error there is no camelCase alias: one name, one spelling
       void client.appEnv.set({ key: "a", value: "b" });

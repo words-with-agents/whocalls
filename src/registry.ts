@@ -9,6 +9,7 @@ import {
   type Kind,
   type Operation,
   type Result,
+  type ResultOf,
   type RunContext,
   type Verdict,
 } from "./operation.ts";
@@ -60,7 +61,7 @@ export interface Registry<App = unknown, Ops extends readonly Operation[] = read
     name: Name,
     input: InputMap<Ops>[Name],
     ctx: CallContext<App>,
-  ): Promise<Result<OutputMap<Ops>[Name]>>;
+  ): Promise<ResultOf<OutputMap<Ops>[Name], KindMap<Ops>[Name]>>;
   /** A name known only as a `string` takes any input. */
   call<Name extends string>(
     name: Name & ([string] extends [Name] ? unknown : never),
@@ -100,6 +101,10 @@ type InputMap<Ops extends readonly Operation[]> = {
 };
 type OutputMap<Ops extends readonly Operation[]> = {
   [O in Ops[number] as O["name"]]: Awaited<ReturnType<O["run"]>>;
+};
+
+type KindMap<Ops extends readonly Operation[]> = {
+  [O in Ops[number] as O["name"]]: O["kind"];
 };
 
 type AppOf<Ops extends readonly Operation[]> = Ops[number] extends {
@@ -545,9 +550,10 @@ function assertDefinitions(
   }
 }
 
-function isJsonSchemaOutput(schema: unknown): boolean {
-  const standard = (schema as { "~standard"?: { jsonSchema?: { output?: unknown } } })["~standard"];
-  return typeof standard?.jsonSchema?.output === "function";
+function isJsonSchemaOutput(schema: {
+  "~standard": { jsonSchema?: { output?: unknown } };
+}): boolean {
+  return typeof schema["~standard"].jsonSchema?.output === "function";
 }
 
 function isStandardSchema(schema: unknown): boolean {

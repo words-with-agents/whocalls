@@ -1,6 +1,11 @@
 import { CALLER_HEADER } from "./adapter.ts";
-import type { Result } from "./operation.ts";
-import type { OperationInput, OperationName, OperationOutput } from "./registry.ts";
+import type { Result, ResultOf } from "./operation.ts";
+import type {
+  OperationInput,
+  OperationName,
+  OperationOutput,
+  RegistryOperation,
+} from "./registry.ts";
 
 export interface ClientOptions {
   /** The handler's base URL, such as `/operations` or `https://flags.example/operations`. */
@@ -14,9 +19,14 @@ export interface ClientOptions {
 
 type ClientHeaders = Headers | Record<string, string>;
 
+type CallResult<R, Name extends OperationName<R>> = ResultOf<
+  OperationOutput<R, Name>,
+  Extract<RegistryOperation<R>, { name: Name }>["kind"]
+>;
+
 type Call<R, Name extends OperationName<R>> = (
   input: OperationInput<R, Name>,
-) => Promise<Result<OperationOutput<R, Name>>>;
+) => Promise<CallResult<R, Name>>;
 
 // `flags.set` becomes `{ flags: { set: Call } }`; the union of names becomes an intersection of trees.
 type Tree<
@@ -41,7 +51,7 @@ export type Client<R> = Intersect<
   call<Name extends OperationName<R>>(
     name: Name,
     input: OperationInput<R, Name>,
-  ): Promise<Result<OperationOutput<R, Name>>>;
+  ): Promise<CallResult<R, Name>>;
 };
 
 /** Pass `typeof registry` as a type argument: the UI imports the type and ships none of the server code. */

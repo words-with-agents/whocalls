@@ -9,7 +9,7 @@ import {
   defineOperation,
   OperationDefinitionError,
   type Operation,
-  type Result,
+  type ResultOf,
 } from "../src/index.ts";
 import type { HttpManifest } from "../src/interfaces.ts";
 import { createMcpServer, toolOf } from "../src/mcp.ts";
@@ -75,7 +75,7 @@ function definitionError(definition: Partial<Operation>) {
 describe("output", () => {
   it("types the handler and the call", async () => {
     const result = await registry.call("jobs.enqueue", { name: "a" }, ctx);
-    expectTypeOf(result).toEqualTypeOf<Result<{ id: string; position: number }>>();
+    expectTypeOf(result).toEqualTypeOf<ResultOf<{ id: string; position: number }, "write">>();
     // The schema is a contract for callers: a wrong shape at runtime is not checked.
     const wrong = operation({
       name: "jobs.wrong",
