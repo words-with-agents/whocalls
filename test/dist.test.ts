@@ -56,4 +56,33 @@ export const registry = createRegistry([ping], { name: "net", version: "1.0.0", 
     const version = await promisify(execFile)("node", ["dist/bin.mjs", "--version"]);
     expect(version.stdout).toContain("0.0.0");
   });
+
+  it("says how to run a TypeScript registry when Node cannot", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "whocalls-bin-"));
+    const plain = join(dir, "registry.ts");
+    await writeFile(plain, "export const registry: unknown = undefined;\n");
+    const run = (file: string, flags: string[] = []) =>
+      promisify(execFile)("node", [...flags, "dist/bin.mjs", file, "--json"]).then(
+        () => expect.unreachable(),
+        (error: { code: number; stdout: string }) => ({
+          code: error.code,
+          error: JSON.parse(error.stdout).error,
+        }),
+      );
+
+    const stripped = await run(plain, ["--no-experimental-strip-types"]);
+    expect(stripped.code).not.toBe(0);
+    expect(stripped.error).toMatchObject({
+      code: "WHOCALLS_NO_TYPESCRIPT",
+      message: `Node ${process.version} cannot run TypeScript, so it cannot load ${plain}.`,
+    });
+    expect(stripped.error.fix).toContain("NODE_OPTIONS=--experimental-strip-types");
+
+    const withEnum = join(dir, "enum.ts");
+    await writeFile(withEnum, "enum Kind { Read }\nexport const registry = Kind.Read;\n");
+    expect((await run(withEnum)).error).toMatchObject({
+      code: "WHOCALLS_TYPESCRIPT_SYNTAX",
+      message: `${withEnum} or a module it imports: TypeScript enum is not supported in strip-only mode.`,
+    });
+  });
 });

@@ -686,7 +686,7 @@ export const { problems } = await checkBoundary(registry, [http], {
 npx whocalls ./src/registry.ts
 ```
 
-It needs a Node that runs `.ts`, or a built `.js` file. `--json` prints it in a JSON envelope.
+A `.ts` module needs a Node that strips types: 22.18 or later, or 22.6 to 22.17 with `NODE_OPTIONS=--experimental-strip-types`. Otherwise point it at a built `.js` file. On a Node that cannot run the file, it fails with `WHOCALLS_NO_TYPESCRIPT`, or `WHOCALLS_TYPESCRIPT_SYNTAX` for an enum, a namespace or a parameter property, and the fix says which of these to do. `--json` prints it in a JSON envelope.
 
 ### Interfaces written by hand
 

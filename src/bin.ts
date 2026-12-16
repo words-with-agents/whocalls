@@ -29,6 +29,36 @@ function usage(message: string, fix: string): FailureError {
   return new FailureError(failure("usage", message, { code: "WHOCALLS_USAGE", fix }));
 }
 
+/**
+ * Node's own error for a TypeScript module it cannot run, as a failure that says how to run it. Node
+ * names no Node version or flag here, and a registry is often a `.ts` file next to the app.
+ */
+function typescriptFailure(error: unknown, file: string): FailureError | undefined {
+  if (!(error instanceof Error) || !("code" in error)) return undefined;
+  const compiled = "or point whocalls at the compiled .js module";
+  if (error.code === "ERR_UNKNOWN_FILE_EXTENSION" && /"\.[cm]?ts"/.test(error.message)) {
+    return new FailureError(
+      failure(
+        "config",
+        `Node ${process.version} cannot run TypeScript, so it cannot load ${file}.`,
+        {
+          code: "WHOCALLS_NO_TYPESCRIPT",
+          fix: `Use Node 22.18 or later with type stripping on (on 22.6 to 22.17, set NODE_OPTIONS=--experimental-strip-types), ${compiled}.`,
+        },
+      ),
+    );
+  }
+  if (error.code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") {
+    return new FailureError(
+      failure("config", `${file} or a module it imports: ${error.message}.`, {
+        code: "WHOCALLS_TYPESCRIPT_SYNTAX",
+        fix: `Node only strips types. Replace enums, namespaces and parameter properties with plain code, set NODE_OPTIONS=--experimental-transform-types, ${compiled}.`,
+      }),
+    );
+  }
+  return undefined;
+}
+
 async function main(argv: string[]): Promise<number> {
   const out = createOut({ tool: "whocalls", argv });
   try {
@@ -56,7 +86,11 @@ async function main(argv: string[]): Promise<number> {
     }
     if (extra.length > 0) throw usage("whocalls takes one module.", "Run `whocalls --help`.");
 
-    const loaded: Record<string, unknown> = await import(pathToFileURL(resolve(file)).href);
+    const loaded: Record<string, unknown> = await import(pathToFileURL(resolve(file)).href).catch(
+      (error: unknown) => {
+        throw typescriptFailure(error, file) ?? error;
+      },
+    );
     const registry = [loaded.registry, loaded.default].find(isRegistry);
     if (!registry) {
       throw usage(

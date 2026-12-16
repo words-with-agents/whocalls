@@ -37,7 +37,7 @@ This file is the contract. Code, tests and README follow it. A change to behavio
 | `whocalls/check` | `src/check.ts` | `checkInterfaces`, `checkBoundary`, the surface helpers |
 | `whocalls/vite` | `src/vite.ts` | `scanClientCalls`, `whocallsUi` Vite plugin |
 | (internal) | `src/adapter.ts` | What the CLI, MCP and HTTP adapters share: `HostContext`, the call context they build from it, the failures they make themselves, the JSON Schema call and the `Origin` rule |
-| bin `whocalls` | `src/bin.ts` | `whocalls <module>` prints the operation by caller matrix of a module that exports a registry as `registry` or by default; `--json`, `--help`, `--version` |
+| bin `whocalls` | `src/bin.ts` | `whocalls <module>` prints the operation by caller matrix of a module that exports a registry as `registry` or by default; `--json`, `--help`, `--version`. Node's `ERR_UNKNOWN_FILE_EXTENSION` on a `.ts` file becomes `WHOCALLS_NO_TYPESCRIPT` and `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` becomes `WHOCALLS_TYPESCRIPT_SYNTAX`, each with the Node version or flag that runs it |
 
 ## Core
 
