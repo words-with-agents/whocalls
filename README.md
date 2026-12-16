@@ -1,5 +1,797 @@
 # whocalls
 
-One list of operations for a CLI, an MCP server, an HTTP API and a UI, with a check that fails when an interface is left out without a written reason.
+whocalls keeps one list of the operations a tool can do and serves it to a CLI, an MCP server, an HTTP API and a UI, with a check that fails when an interface leaves one out without a written reason.
 
-The design is in [design/design.md](design/design.md).
+A tool has a CLI, an MCP server, an HTTP API and a UI, and each is written by hand, so they drift.
+An operation exists in one and is missing in another, and nobody decided that.
+whocalls turns "nobody decided" into a failing test.
+
+## Install
+
+```sh
+pnpm add whocalls
+```
+
+whocalls requires Node 22.12 or later. It needs a schema library that implements [Standard Schema](https://standardschema.dev) together with its JSON Schema interface, such as valibot with `@valibot/to-json-schema`, zod or arktype. The only dependency is [readerly](https://github.com/words-with-agents/readerly), which the CLI uses to print. It is at 0.x, so minor versions can break the API.
+
+## Quick start
+
+Define the operations once. Each one is a job someone would name: a kind, a description, an input schema and a handler.
+
+<!-- example: registry.ts -->
+
+```ts
+import { toStandardJsonSchema } from "@valibot/to-json-schema";
+import { createRegistry, defineOperation, OperationError, unchanged } from "whocalls";
+import * as v from "valibot";
+
+// What your handlers need: a database, a client, the current user's permissions.
+export interface App {
+  flags: Map<string, "on" | "off">;
+  /** Approvals a person granted. A call consumes its grant. */
+  grants: Set<string>;
+}
+
+const operation = defineOperation<App>();
+
+const environment = v.pipe(
+  v.picklist(["staging", "production"]),
+  v.description("The environment the flag lives in."),
+);
+
+export const findFlags = operation({
+  name: "flags.find",
+  kind: "read",
+  description: "Finds flags by name. Use it before setting a flag to see its state.",
+  input: toStandardJsonSchema(
+    v.object({
+      query: v.optional(v.pipe(v.string(), v.description("Part of the flag name.")), ""),
+    }),
+  ),
+  run: (input, ctx) => ({
+    flags: [...ctx.app.flags]
+      .filter(([key]) => key.includes(input.query))
+      .map(([key, state]) => ({ key, state })),
+  }),
+  mcp: { tool: "find_flags", title: "Find flags" },
+});
+
+export const setFlag = operation({
+  name: "flags.set",
+  kind: "write",
+  description: "Turns a flag on or off in one environment. Production needs a person's approval.",
+  input: toStandardJsonSchema(
+    v.object({
+      environment,
+      flag: v.pipe(v.string(), v.minLength(1), v.description("The flag name, such as checkout.")),
+      state: v.pipe(v.picklist(["on", "off"]), v.description("The state to set.")),
+    }),
+  ),
+  approval: (input) => input.environment === "production",
+  run: (input, ctx) => {
+    const key = `${input.environment}/${input.flag}`;
+    const current = ctx.app.flags.get(key);
+    if (current === undefined) {
+      throw new OperationError({
+        code: "FLAG_NOT_FOUND",
+        why: `There is no flag "${input.flag}" in ${input.environment}.`,
+        fix: "Find the flag's name with flags.find.",
+        changed: "no",
+      });
+    }
+    if (current === input.state) return unchanged(input, `${input.flag} was already ${current}.`);
+    ctx.app.flags.set(key, input.state);
+    return input;
+  },
+  report: (output) => `${output.flag} is now ${output.state} in ${output.environment}.`,
+  mcp: { tool: "set_flag", title: "Set a flag" },
+});
+
+export const clearCache = operation({
+  name: "cache.clear",
+  kind: "destructive",
+  description: "Clears the flag cache, so every service reads flags again.",
+  input: toStandardJsonSchema(v.object({})),
+  run: () => ({ cleared: true }),
+  report: () => "Cleared the flag cache.",
+  exclude: {
+    mcp: "Clearing the cache slows every service for a minute. An operator runs `acme cache clear`.",
+    ui: "Only operators clear the cache, from the CLI.",
+  },
+});
+
+export const registry = createRegistry([findFlags, setFlag, clearCache], {
+  name: "acme",
+  version: "1.0.0",
+  callers: ["cli", "mcp", "http", "ui"],
+  // Runs before every operation's own `allow`, on every interface.
+  allow: (ctx, op) => (op.kind === "read" || ctx.user ? true : { needs: "a signed-in user" }),
+  approval: {
+    // True when a person approved this exact request. You store and consume the grants.
+    check: ({ operation, inputHash, ctx }) =>
+      ctx.app.grants.delete(`${operation}:${inputHash}:${ctx.actor?.id ?? "person"}`),
+    url: ({ operation }) => `https://flags.example/approve?operation=${operation}`,
+  },
+});
+
+export function createApp(): App {
+  return {
+    flags: new Map([
+      ["staging/checkout", "on"],
+      ["production/checkout", "on"],
+      ["production/dark-mode", "off"],
+    ]),
+    grants: new Set(),
+  };
+}
+```
+
+`callers` lists the interfaces this tool serves. `createRegistry` throws, naming the operation, when one is neither served nor excluded on a caller you listed, so you cannot forget one.
+
+Every interface is an adapter over `registry.call`. Each takes a `context` that says who is asking, which you build from your own session.
+
+### CLI
+
+<!-- example: cli.ts -->
+
+```ts
+import { createCli } from "whocalls/cli";
+import { createApp, registry } from "./registry.ts";
+
+const app = createApp();
+
+export const cli = createCli(registry, {
+  context: () => ({ app, user: { id: "maxi" } }),
+});
+```
+
+In your bin file, run `process.exitCode = await cli.run(process.argv.slice(2))`. The command is the operation name split on dots, and each property of the input is a flag:
+
+```sh
+acme flags find --query dark
+```
+
+A person at a terminal reads the message. A pipe, or `--json`, gets the full `Result`:
+
+<!-- output: cli.find -->
+
+```json
+{
+  "ok": true,
+  "operation": "flags.find",
+  "changed": "no",
+  "output": { "flags": [{ "key": "production/dark-mode", "state": "off" }] }
+}
+```
+
+`acme --help` lists the commands, `acme flags set --help` describes one, and `--input <json | @file | ->` passes the whole input.
+
+### MCP server
+
+<!-- example: mcp.ts -->
+
+```ts
+import { createMcpServer } from "whocalls/mcp";
+import { createApp, registry } from "./registry.ts";
+
+const app = createApp();
+
+export const server = createMcpServer(registry, {
+  instructions: "Find flags before you set one.",
+  // `request` is undefined over stdio. Read the person from your session when it is not.
+  context: () => ({ app, user: { id: "maxi" }, actor: { id: "assistant", kind: "agent" } }),
+});
+
+// Over stdio: `await server.stdio()`. Over HTTP, on Node, a Worker or any fetch runtime:
+export default { fetch: (request: Request) => server.fetch(request) };
+```
+
+The server speaks the `2026-07-28`, `2025-11-25` and `2025-06-18` revisions, with no SDK. `acme mcp` serves it over stdio when you pass `createCli` the option `mcp: server`.
+
+### HTTP
+
+<!-- example: http.ts -->
+
+```ts
+import { createHttpHandler } from "whocalls/http";
+import { createApp, registry } from "./registry.ts";
+
+const app = createApp();
+
+export const handler = createHttpHandler(registry, {
+  // Authenticate before `fetch`, and load the person's permissions here.
+  context: (request) => ({
+    app,
+    ...(request.headers.has("authorization") ? { user: { id: "maxi" } } : {}),
+  }),
+});
+
+// Mounted at /operations: POST /operations/flags.find, GET /operations for the manifest.
+export default { fetch: (request: Request) => handler.fetch(request) };
+```
+
+`POST /operations/<name>` takes the input as JSON and always answers with the `Result`. `GET /operations` lists the operations the caller may use, with their JSON Schemas. A browser request from another origin gets 403, and so does a form post, which cannot send `content-type: application/json`.
+
+### Typed client in a UI
+
+<!-- example: client.ts -->
+
+```ts
+import { createClient } from "whocalls/client";
+import type { registry } from "./registry.ts";
+
+// Only the registry's type crosses into the UI, so none of its code ships.
+export const client = createClient<typeof registry>({
+  baseUrl: "https://flags.example/operations",
+  caller: "ui",
+  headers: { authorization: "Bearer token" },
+});
+```
+
+<!-- example: ui/flags.ts -->
+
+```ts
+import { client } from "../client.ts";
+
+export async function turnOff(flag: string): Promise<string> {
+  const result = await client.flags.set({ environment: "staging", flag, state: "off" });
+  return result.ok ? (result.message ?? "") : result.failure.why;
+}
+
+export async function listFlags(): Promise<string[]> {
+  const result = await client.flags.find({ query: "check" });
+  return result.ok ? result.output.flags.map((flag) => flag.key) : [];
+}
+```
+
+Names and inputs are checked by TypeScript. The client returns the server's `Result` for every status. It throws only when `fetch` does or the body is not JSON. `caller: "ui"` makes the registry treat the call as the UI's, so `exclude.ui` applies.
+
+## MCP tools are declared, not derived
+
+There is no option that turns every operation into a tool. Most operations are not jobs someone asks a model for, and a long tool list makes a model choose worse. The check warns past 30 tools.
+
+So each operation says what it is on MCP, in exactly one of four ways:
+
+<!-- example: declared.ts -->
+
+```ts
+import { toStandardJsonSchema } from "@valibot/to-json-schema";
+import { createRegistry, defineOperation } from "whocalls";
+import * as v from "valibot";
+
+const operation = defineOperation();
+const input = toStandardJsonSchema(v.object({}));
+
+// A job someone asks a model for: it gets a tool, named here, not derived from `flags.find`.
+const find = operation({
+  name: "flags.find",
+  kind: "read",
+  description: "Finds flags by name.",
+  input,
+  run: () => [],
+  mcp: { tool: "find_flags", title: "Find flags" },
+});
+
+// A step of that job, not a job: it rides on the tool of `flags.set` and gets no tool of its own.
+const set = operation({
+  name: "flags.set",
+  kind: "write",
+  description: "Turns a flag on or off and posts a notice.",
+  input,
+  run: () => ({}),
+  report: () => "Set.",
+  mcp: { tool: "set_flag", title: "Set a flag" },
+});
+const notice = operation({
+  name: "notices.post",
+  kind: "write",
+  description: "Posts a notice to the team channel.",
+  input,
+  run: () => ({}),
+  report: () => "Posted.",
+  mcp: { via: "flags.set" },
+});
+
+// Rarely needed: found through the catalog tools instead of a tool of its own.
+const exportFlags = operation({
+  name: "flags.export",
+  kind: "read",
+  description: "Exports every flag as CSV.",
+  input,
+  run: () => "",
+  mcp: { catalog: true },
+});
+
+// Left out on purpose, and the reason is the error a model reads when it asks.
+const rotate = operation({
+  name: "keys.rotate",
+  kind: "destructive",
+  description: "Rotates the signing key.",
+  input,
+  run: () => ({}),
+  report: () => "Rotated.",
+  exclude: { mcp: "A key rotation needs a person at a terminal: run `flags keys rotate`." },
+});
+
+export const registry = createRegistry([find, set, notice, exportFlags, rotate], {
+  name: "flags",
+  version: "1.0.0",
+  callers: ["mcp"],
+});
+```
+
+- `mcp: { tool, title }` is a tool. The name must be snake case.
+- `mcp: { via }` is covered by the tool of another operation, which calls it with `ctx.call`. It gets no tool of its own. The tool's operation must be a `tool`, and its kind at least as strong as this one (`read`, then `write`, then `destructive`).
+- `mcp: { catalog: true }` puts the operation behind `search_operations`, `describe_operation` and `run_read_operation`. `run_write_operation` appears when a listed catalog operation writes and the call is not read-only. The runners refuse anything not in the catalog.
+- `exclude: { mcp: reason }` keeps it off MCP. A model that asks for it gets the reason, and so should say where to do it instead. An empty reason throws.
+
+`exclude` takes any caller (`cli`, `http`, `ui`) the same way. The design behind this is in [design/design.md](design/design.md).
+
+## Approval
+
+A model cannot approve its own call. There is no `confirm`, `approved` or `force` field in an input, and an adapter never reads one.
+
+An operation with `approval: "person"`, or a function of the input that returns true, runs only when the host's `approval.check` says a person approved this exact request. The request holds the operation name, a hash of the validated input and the actor, so a grant for one input does not cover another. You store the grants and consume them in `check`; whocalls does not.
+
+Without a grant, the call fails and the handler does not run. The `fix` says where a person can approve it:
+
+<!-- output: calls.needsApproval -->
+
+```json
+{
+  "ok": false,
+  "operation": "flags.set",
+  "changed": "no",
+  "failure": {
+    "code": "WHOCALLS_APPROVAL_REQUIRED",
+    "why": "flags.set needs a person's approval for this input.",
+    "fix": "Ask a person to approve it at https://flags.example/approve?operation=flags.set, then call again with the same input.",
+    "approvalUrl": "https://flags.example/approve?operation=flags.set"
+  }
+}
+```
+
+A client that supports URL elicitation gets the `approvalUrl` as a request to open it, and retries after the person approves.
+
+Only the CLI can say that a person confirmed. At a terminal it asks, and the answer sets `confirmedByPerson`. In a script a person wrote, `--yes` does the same. When readerly detects an agent, `--yes` does nothing, so an agent that runs the CLI cannot approve its own call. Adapter contexts drop `confirmedByPerson` if a host passes it.
+
+## Results
+
+`registry.call(name, input, ctx)` never throws for a failed operation. It returns a `Result`:
+
+```typescript
+type Result<Output> =
+  | {
+      ok: true;
+      operation: string;
+      changed: "yes" | "no";
+      output: Output;
+      message?: string;
+      durationMs: number;
+    }
+  | {
+      ok: false;
+      operation: string;
+      changed: "no" | "unknown";
+      failure: Failure;
+      durationMs: number;
+    };
+
+interface Failure {
+  code: string;
+  why: string;
+  fix?: string;
+  docs?: string;
+  needs?: string;
+  approvalUrl?: string;
+  issues?: { path: string; message: string }[];
+}
+```
+
+`changed` says what the call did, so a model does not have to guess:
+
+- `"yes"`: a write ran.
+- `"no"`: a read, a dry run, a handler that returned `unchanged(output, message)`, or a failure before the handler started.
+- `"unknown"`: a write or destructive handler threw or timed out after it started. Check before you run it again. A handler that knows nothing changed throws an `OperationError` with `changed: "no"`.
+
+A write or destructive operation needs a `report`, one sentence that becomes the `message`. These are the examples above, run (`durationMs` left out):
+
+<!-- example: calls.ts -->
+
+```ts
+import { createApp, registry } from "./registry.ts";
+
+const app = createApp();
+const person = { caller: "cli", app, user: { id: "maxi" } } as const;
+
+export const found = await registry.call("flags.find", { query: "dark" }, person);
+
+// A write that works, and one that changes nothing.
+export const turnedOff = await registry.call(
+  "flags.set",
+  { environment: "staging", flag: "checkout", state: "off" },
+  person,
+);
+export const alreadyOff = await registry.call(
+  "flags.set",
+  { environment: "staging", flag: "checkout", state: "off" },
+  person,
+);
+
+// Production needs a person's approval, which the input cannot carry.
+export const needsApproval = await registry.call(
+  "flags.set",
+  { environment: "production", flag: "checkout", state: "off" },
+  person,
+);
+
+// A failure of the handler's own, and one before it ran.
+export const missingFlag = await registry.call(
+  "flags.set",
+  { environment: "staging", flag: "nope", state: "on" },
+  person,
+);
+export const badInput = await registry.call("flags.set", { environment: "dev" }, person);
+
+// No signed-in user, so `allow` refuses the write.
+export const notAllowed = await registry.call("cache.clear", {}, { caller: "http", app });
+
+// Read-only mode: the same call, refused for what it is.
+export const readOnly = await registry.call(
+  "flags.set",
+  { environment: "staging", flag: "checkout", state: "on" },
+  { ...person, readOnly: true },
+);
+export const listed = registry
+  .list({ caller: "mcp", app, user: { id: "maxi" }, readOnly: true })
+  .map((op) => op.name);
+```
+
+<!-- output: calls.alreadyOff -->
+
+```json
+{
+  "ok": true,
+  "operation": "flags.set",
+  "changed": "no",
+  "output": { "environment": "staging", "flag": "checkout", "state": "off" },
+  "message": "checkout was already off."
+}
+```
+
+<!-- output: calls.missingFlag -->
+
+```json
+{
+  "ok": false,
+  "operation": "flags.set",
+  "changed": "no",
+  "failure": {
+    "code": "FLAG_NOT_FOUND",
+    "why": "There is no flag \"nope\" in staging.",
+    "fix": "Find the flag's name with flags.find."
+  }
+}
+```
+
+A failure has a `code`, a `why` and, when there is one, a `fix`, in the shape of a [nostics](https://github.com/vercel-labs/nostics) diagnostic, so `readerly/nostics` can print it. Every code whocalls makes starts with `WHOCALLS_`. Your handler's own codes, such as `FLAG_NOT_FOUND`, pass through.
+
+| Code                         | HTTP status | CLI exit code | When                                                                                                              |
+| ---------------------------- | ----------- | ------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `WHOCALLS_UNKNOWN_OPERATION` | 404         | 2             | No operation has that name. The fix lists the closest names.                                                      |
+| `WHOCALLS_EXCLUDED`          | 404         | 2             | The operation is excluded for this caller. `why` is the reason.                                                   |
+| `WHOCALLS_INVALID_INPUT`     | 400         | 2             | The input failed validation. `issues` lists every problem.                                                        |
+| `WHOCALLS_READ_ONLY`         | 403         | 1             | Read-only mode, and the operation writes.                                                                         |
+| `WHOCALLS_NOT_ALLOWED`       | 403         | 1             | `allow` refused. `needs` says what the caller lacks.                                                              |
+| `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | No person approved this input. `approvalUrl` says where.                                                          |
+| `WHOCALLS_TIMEOUT`           | 504         | 1             | The handler passed `timeoutMs`.                                                                                   |
+| `WHOCALLS_FAILED`            | 500         | 1             | The handler threw something that is not an `OperationError`.                                                      |
+| `WHOCALLS_HOST_FAILED`       | 500         | 1             | Your `context`, `allow` or `approval.check` threw. The error's message is not shown, because it may hold a token. |
+
+A handler's own code gets 500 over HTTP and exit code 1. On the CLI, a name that matches no command is a usage error with `WHOCALLS_USAGE` and exit code 2, which is why the first two rows are 2.
+
+The HTTP adapter adds failures of its own, in the same shape: 400 `WHOCALLS_INVALID_JSON`, 403 `WHOCALLS_FORBIDDEN_ORIGIN`, 404 `WHOCALLS_UNKNOWN_ROUTE`, 405 `WHOCALLS_METHOD_NOT_ALLOWED`, 413 `WHOCALLS_BODY_TOO_LARGE` and 415 `WHOCALLS_UNSUPPORTED_MEDIA_TYPE`.
+
+## Read-only mode and `allow`
+
+`allow` is one boundary for every interface. The registry's `allow` runs first, then the operation's own, when an adapter lists operations and again on every call, including a call to an operation the list hid. It returns `true` or `{ needs }`, and it is synchronous, so load permissions in `context()` and read them from `ctx`.
+
+Read-only mode is one filter in the same place. A call with `readOnly: true` refuses every operation whose kind is not `read`, unless its `readOnlyWhen(input)` is true, as in a dry run. The list drops the same operations, so list and call agree:
+
+<!-- output: calls.readOnly -->
+
+```json
+{
+  "ok": false,
+  "operation": "flags.set",
+  "changed": "no",
+  "failure": {
+    "code": "WHOCALLS_READ_ONLY",
+    "why": "flags.set is a write operation and this call is read-only.",
+    "fix": "Ask a person to run it from a session that can write."
+  }
+}
+```
+
+Set `readOnly` in the `context` of an adapter, or pass `--read-only` to the CLI. MCP does not list write tools in read-only mode.
+
+## The check
+
+`checkInterfaces` compares the registry with what each interface serves, in both directions. Put it in a test. Each adapter has a `surface()` that lists what it serves, without running anything:
+
+<!-- example: check.ts -->
+
+```ts
+import { checkInterfaces, uiSurface } from "whocalls/check";
+import { scanClientCalls } from "whocalls/vite";
+import { cli } from "./cli.ts";
+import { handler } from "./http.ts";
+import { server } from "./mcp.ts";
+import { registry } from "./registry.ts";
+
+export const { problems, matrix } = checkInterfaces(registry, {
+  cli: cli.surface(),
+  mcp: server.surface(),
+  http: handler.surface(),
+  // The files that call the typed client: `src` in your project.
+  ui: uiSurface(scanClientCalls({ root: import.meta.dirname, include: ["ui"] })),
+});
+```
+
+Assert `problems` is empty, for example `expect(problems).toEqual([])`. `matrix` is the table of every operation by interface:
+
+<!-- output: check.matrix -->
+
+```text
+| operation   | cli         | mcp        | http        | ui         |
+| ----------- | ----------- | ---------- | ----------- | ---------- |
+| flags.find  | flags find  | find_flags | flags.find  | flags.find |
+| flags.set   | flags set   | set_flag   | flags.set   | flags.set  |
+| cache.clear | cache clear | excluded   | cache.clear | excluded   |
+```
+
+Without the `set_flag` tool and with no UI surface, the check says so:
+
+<!-- example: missing.ts -->
+
+```ts
+import { checkInterfaces } from "whocalls/check";
+import { cli } from "./cli.ts";
+import { handler } from "./http.ts";
+import { server } from "./mcp.ts";
+import { registry } from "./registry.ts";
+
+// An MCP server that lost its set_flag tool, and no UI surface at all.
+export const { problems } = checkInterfaces(registry, {
+  cli: cli.surface(),
+  mcp: server.surface().filter((entry) => entry.id !== "set_flag"),
+  http: handler.surface(),
+});
+```
+
+<!-- output: missing.problems -->
+
+```json
+[
+  {
+    "code": "MISSING",
+    "severity": "error",
+    "caller": "mcp",
+    "operation": "flags.set",
+    "why": "flags.set is neither served on mcp nor excluded from it.",
+    "fix": "Serve it on mcp, or add exclude.mcp with why, and where to do it instead."
+  },
+  {
+    "code": "NO_SURFACE",
+    "severity": "error",
+    "caller": "ui",
+    "why": "The registry serves ui, and the check got nothing it serves.",
+    "fix": "Pass surfaces.ui, from uiSurface(scan), with the scan from whocallsUi or scanClientCalls."
+  }
+]
+```
+
+These are the problem codes:
+
+| Code                       | Severity | Meaning                                                                                           |
+| -------------------------- | -------- | ------------------------------------------------------------------------------------------------- |
+| `MISSING`                  | error    | An operation is neither reachable nor excluded on a caller the registry serves.                   |
+| `EXCLUDED_BUT_SERVED`      | error    | An interface serves an operation the registry excludes for it.                                    |
+| `UNKNOWN_ENTRY`            | error    | An interface serves a tool, command, route or action that maps to no operation and has no reason. |
+| `UNKNOWN_OPERATION`        | error    | An entry names an operation the registry does not have.                                           |
+| `NO_SURFACE`               | error    | The registry serves a caller and the check got no surface for it.                                 |
+| `MULTI_OPERATION_ACTION`   | warning  | A UI action reaches several writes, which suggests a missing job.                                 |
+| `MCP_HINT_MISMATCH`        | error    | A tool's `readOnlyHint`, `destructiveHint` or `idempotentHint` disagrees with its operation.      |
+| `MCP_UNDESCRIBED_PROPERTY` | warning  | A top-level input property of a tool has no description.                                          |
+| `MCP_TOO_MANY_TOOLS`       | warning  | The server lists more than 30 tools.                                                              |
+| `HANDLER_RAN`              | error    | From `checkBoundary`: a handler ran for a context that `allow` refuses.                           |
+| `NOT_REACHED`              | warning  | From `checkBoundary`: the probe's input failed validation, so `allow` was never reached.          |
+
+Pass `mcpToolList: checkMcpToolList` from [is-mcp-ok](https://github.com/words-with-agents/is-mcp-ok) in the options to add its findings.
+
+### The boundary
+
+`checkInterfaces` reads what is served. `checkBoundary` checks what happens on a call: it calls every write and destructive operation through each adapter you give it, with a context that `allow` refuses and no approval grant. It reports any call whose handler ran. For the duration it swaps each handler for a probe, so nothing is written.
+
+<!-- example: boundary.ts -->
+
+```ts
+import { checkBoundary, type BoundaryAdapter } from "whocalls/check";
+import { createHttpHandler } from "whocalls/http";
+import type { Result } from "whocalls";
+import { createApp, registry, type App } from "./registry.ts";
+
+// An adapter takes a call the way its interface would. `ctx` lacks `caller`: the adapter sets it.
+const http: BoundaryAdapter<App> = {
+  name: "http",
+  async call(name, input, ctx) {
+    const handler = createHttpHandler(registry, { context: () => ctx });
+    const response = await handler.fetch(
+      new Request(`https://flags.example/operations/${name}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input),
+      }),
+    );
+    return (await response.json()) as Result;
+  },
+};
+
+export const { problems } = await checkBoundary(registry, [http], {
+  // A context that `allow` refuses for every write: nobody is signed in.
+  denied: { app: createApp() },
+  // A valid input per write, so each call gets past validation to `allow`.
+  operations: { "flags.set": { environment: "staging", flag: "checkout", state: "off" } },
+});
+```
+
+`problems` is empty here. An adapter that ran a handler without going through `registry.call` would get a `HANDLER_RAN`.
+
+### The matrix
+
+`formatMatrix(registry)` returns the table above. The `whocalls` binary prints it for a module that exports a registry as `registry` or as its default export:
+
+```sh
+npx whocalls ./src/registry.ts
+```
+
+It needs a Node that runs `.ts`, or a built `.js` file. `--json` prints it in a JSON envelope.
+
+### Interfaces written by hand
+
+When the CLI, the server or the API is not made by whocalls, turn what it serves into entries with `mcpSurface` (from a `tools/list` result), `cliSurface` (a list of commands), `httpSurface` (the manifest) and `uiSurface` (a scan). The check treats them like the adapters' own:
+
+<!-- example: handwritten.ts -->
+
+```ts
+import { checkInterfaces, cliSurface, httpSurface, mcpSurface, uiSurface } from "whocalls/check";
+import { registry } from "./registry.ts";
+
+const tool = (name: string, readOnly: boolean) => ({
+  name,
+  inputSchema: { type: "object" as const },
+  annotations: readOnly
+    ? { readOnlyHint: true }
+    : { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+});
+const route = (name: string, kind: "read" | "write" | "destructive") => ({
+  name,
+  kind,
+  summary: "",
+  description: "",
+  inputSchema: {},
+});
+
+// What a server written by hand lists, a CLI it prints and a UI it calls, in the shapes the check reads.
+export const { problems } = checkInterfaces(registry, {
+  // The result of your server's `tools/list`.
+  mcp: mcpSurface(registry, [tool("find_flags", true), tool("set_flag", false)]),
+  cli: cliSurface([
+    { command: ["flags", "find"], operation: "flags.find" },
+    { command: ["flags", "set"], operation: "flags.set" },
+    { command: ["cache", "clear"], operation: "cache.clear" },
+  ]),
+  // The body of `GET /operations`.
+  http: httpSurface({
+    name: "flags",
+    operations: [
+      route("flags.find", "read"),
+      route("flags.set", "write"),
+      route("cache.clear", "destructive"),
+    ],
+  }),
+  // Per file, the operations it calls.
+  ui: uiSurface({ "src/Flags.vue": ["flags.find", "flags.set"] }),
+});
+```
+
+An entry that lives on one interface only, such as a tool that reaches no operation, says why with `{ id, only: reason }`.
+
+## What the UI calls
+
+A UI is the hardest interface to check, because nothing lists what it calls. whocalls reads the source for calls through the typed client.
+
+<!-- example: scan.ts -->
+
+```ts
+import { scanClientCalls } from "whocalls/vite";
+
+// File names are relative to `root`. A file with no call is left out.
+export const scan = scanClientCalls({ root: import.meta.dirname, include: ["ui"] });
+```
+
+<!-- output: scan.scan -->
+
+```json
+{ "ui/flags.ts": ["flags.find", "flags.set"] }
+```
+
+The Vite plugin runs the same scan at each build and writes it to `.whocalls/ui.json`, which your test reads and passes to `uiSurface`:
+
+<!-- example: vite-plugin.ts -->
+
+```ts
+import { whocallsUi } from "whocalls/vite";
+
+export default {
+  // At each build it writes the scan to .whocalls/ui.json, for `uiSurface` in your test.
+  plugins: [whocallsUi({ include: ["src"], client: ["client", "api"] })],
+};
+```
+
+`include` lists the directories to read under the project root, recursively (default `["src"]`), and `client` the identifiers the typed client is held in (default `["client"]`). It reads `.ts`, `.tsx`, `.js`, `.vue`, `.svelte` and the other script extensions, and skips `node_modules`, `dist` and `.git`.
+
+The scan reads text and has no parser. It recognises:
+
+- `client.flags.set(…)`, a chain of at least two lowercase segments and a call, across line breaks and with `?.`.
+- `client.call("flags.set", …)` with a quoted name.
+
+It cannot see a name built at run time, a client passed around under another identifier, a hand-written `fetch`, or a call made through a helper in another file. It counts calls inside comments, and it cannot tell the actions in one file apart, so `uiSurface` makes one action per file. Anything it reads that is not an operation, such as `client.value.toString()`, shows up as `UNKNOWN_OPERATION` in the check: rename the client or the object.
+
+### Counting real usage
+
+The check says what is served. `onCall` says what is used. It runs, awaited, after every call, with the interface, the user and actor, the parent operation for a nested call, and the `Result`. An error in it is swallowed.
+
+<!-- example: usage.ts -->
+
+```ts
+import { createRegistry } from "whocalls";
+import { clearCache, createApp, findFlags } from "./registry.ts";
+
+export const usage = new Map<string, number>();
+
+// `onCall` runs after every call, nested ones too, with the interface that made it.
+const counted = createRegistry([findFlags, clearCache], {
+  name: "acme",
+  version: "1.0.0",
+  callers: ["cli", "mcp", "http", "ui"],
+  onCall: ({ caller, result }) => {
+    const key = `${caller} ${result.operation}`;
+    usage.set(key, (usage.get(key) ?? 0) + 1);
+  },
+});
+
+const app = createApp();
+await counted.call("flags.find", {}, { caller: "ui", app });
+await counted.call("flags.find", {}, { caller: "mcp", app });
+await counted.call("flags.find", {}, { caller: "ui", app });
+```
+
+<!-- output: usage.usage -->
+
+```json
+{ "ui flags.find": 2, "mcp flags.find": 1 }
+```
+
+An operation that no interface calls for a month is a candidate to remove, and one with no UI calls may not need that exclusion.
+
+## What it does not do
+
+- It does not authenticate. You do that before the adapter, and pass the person in `context()`.
+- It does not host a transport. `fetch` and `stdio` give you handlers; you mount them on your server, Worker or process.
+- It does not write an OpenAPI document. `GET <base>` lists operations with their JSON Schemas, and that is all.
+- It does not derive MCP tools from operations, and never will.
+
+## License
+
+[MIT](LICENSE)
