@@ -36,7 +36,7 @@ This file is the contract. Code, tests and README follow it. A change to behavio
 | `whocalls/cli` | `src/cli.ts` | `createCli` |
 | `whocalls/check` | `src/check.ts` | `checkInterfaces`, `checkBoundary`, the surface helpers |
 | `whocalls/vite` | `src/vite.ts` | `scanClientCalls`, `whocallsUi` Vite plugin |
-| bin `whocalls` | `src/bin.ts` | prints the operation by caller matrix of a registry module |
+| bin `whocalls` | `src/bin.ts` | `whocalls <module>` prints the operation by caller matrix of a module that exports a registry as `registry` or by default; `--json`, `--help`, `--version` |
 
 ## Core
 
@@ -248,20 +248,21 @@ The client is a `Proxy`: property access builds the dotted name and a call posts
 createCli(registry, {
   version: string,
   context(): Omit<CallContext<App>, "caller" | "confirmedByPerson"> | Promise<...>,
-  io?: Io, // readerly's
+  mcp?: { stdio(): Promise<void> }, // the MCP server `mytool mcp` serves; `createMcpServer`'s result fits
+  io?: Partial<Io>, // readerly's: env, stdout, stderr, stdin, now. Tests pass fakes, with `isTTY` on the streams.
 }): {
   run(argv: string[]): Promise<number>; // exit code
   commands(): { command: string[]; operation: string }[];
 }
 ```
 
-- The command is the name's segments (`flags.set` → `mytool flags set`), or `cli.command`.
-- Flags come from the input's JSON Schema: one `--kebab-case` flag per top-level property; booleans take no value and have `--no-`; arrays repeat; nested objects take JSON. `cli.positional` names properties filled by position. `--input <json | @file | ->` passes the whole input.
-- Global flags: `--help`, `--version`, `--json`, `--yes`, `--read-only`. Argument parsing uses `node:util` `parseArgs`.
-- `mytool --help` lists the commands with summaries. `mytool flags set --help` prints the description and each flag with its schema description, type and default.
-- Output goes through readerly's `createOut`: the message for a person, a compact record for an agent, the full `Result` for `--json`. A failure prints `why` on the first line, then `fix`, and sets a non-zero exit code: 2 for usage and invalid input, 1 otherwise.
-- A destructive operation, or one that needs approval, asks through `out.confirm`. A person in a terminal who agrees sets `confirmedByPerson`. `--yes` sets it for scripts a person wrote. An agent reader gets the `next:` line readerly prints and nothing runs.
-- `mytool mcp` serves the registry over stdio when the registry serves `"mcp"`.
+- The command is the name's segments (`flags.set` → `mytool flags set`), or `cli.command`. Command words lead the line, then the flags.
+- Flags come from the input's JSON Schema: one `--kebab-case` flag per top-level property; booleans take no value and have `--no-`; an `enum` flag takes one of its values; arrays repeat; objects and anything else take JSON. `cli.positional` names properties filled by position. `--input <json | @file | ->` passes the whole input, and flags override it. A property whose flag would be a global flag, or one of readerly's (`--format`, `--max-chars`, `--full`, `--verbose`, `--quiet`, `--color`, `--non-interactive`), throws in `createCli`.
+- Global flags: `--help`, `--version`, `--json`, `--yes`, `--read-only`, `--input`. Argument parsing uses `node:util` `parseArgs`.
+- `mytool --help` lists the commands grouped by their first segment, with summaries. `mytool flags` lists one group. `mytool flags set --help` prints the description, the kind and each flag with its schema description, type, whether it is required and its default. An unknown command or flag fails with exit code 2 and the nearest name.
+- Output goes through readerly's `createOut`: a person at a terminal reads the message and, for a write, `changed:`; an agent reads readerly's compact record. `--json`, and a pipe, print the full `Result`, and for a failure before any call `{ ok: false, failure }`. A failure prints `why` on the first line, then `fix`, and sets a non-zero exit code: 2 for usage and invalid input, 1 otherwise.
+- The CLI asks a person for a destructive operation that is not a dry run (`readOnlyWhen` true), and for any operation the registry answers with `WHOCALLS_APPROVAL_REQUIRED`: it calls, and on that failure asks and calls again with `confirmedByPerson`. It asks through `out.confirm` when a person is at a terminal, and the answer, or `--yes`, sets `confirmedByPerson`. Without a terminal, `--yes` sets it unless readerly detects an agent, so a script a person wrote can approve and an agent cannot. Otherwise nothing runs and the failure is `WHOCALLS_APPROVAL_REQUIRED` with a `fix` that says how to run it. Read-only mode never asks.
+- `mytool mcp` serves the registry over stdio when the registry serves `"mcp"` and `createCli` got `mcp`. It is not in `commands()`: it reaches no operation.
 
 ## Check
 
