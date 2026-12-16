@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { checkInterfaces, httpSurface } from "../src/check.ts";
 import { createHttpHandler, type HttpOptions } from "../src/http.ts";
 import type { HttpManifest } from "../src/interfaces.ts";
-import { createRegistry, type CallEvent, type Result } from "../src/index.ts";
+import { createRegistry, type CallEvent, type HostContext, type Result } from "../src/index.ts";
 import { createApp, type App } from "./example/app.ts";
 import { grantKey, operations, registry } from "./example/registry.ts";
 
@@ -33,7 +33,7 @@ function failureOf(body: Result) {
 describe("POST <base>/<operation>", () => {
   it("runs the operation through the registry and returns the Result", async () => {
     const { handler, app } = setup();
-    const response = await handler(
+    const response = await handler.fetch(
       new Request(
         url("/operations/flags.set"),
         json({ environment: "staging", flag: "checkout", state: "off" }),
@@ -71,7 +71,7 @@ describe("POST <base>/<operation>", () => {
     const { handler } = setup(createApp("operator"), {
       context: () => ({ app: createApp("operator"), actor: { id: "a1", kind: "agent" } }),
     });
-    const response = await handler(new Request(url(`/operations/${name}`), json(input)));
+    const response = await handler.fetch(new Request(url(`/operations/${name}`), json(input)));
     const body = await result(response);
     expect(response.status).toBe(status);
     expect(failureOf(body).code).toBe(code);
@@ -79,7 +79,7 @@ describe("POST <base>/<operation>", () => {
 
   it("maps a role that may not write to 403 with what it needs", async () => {
     const { handler } = setup(createApp("viewer"));
-    const response = await handler(
+    const response = await handler.fetch(
       new Request(
         url("/operations/flags.set"),
         json({ environment: "staging", flag: "checkout", state: "off" }),
@@ -96,7 +96,7 @@ describe("POST <base>/<operation>", () => {
     const { handler, app } = setup(createApp("operator"), {
       context: () => ({ app: createApp("operator"), readOnly: true }),
     });
-    const write = await handler(
+    const write = await handler.fetch(
       new Request(
         url("/operations/flags.set"),
         json({ environment: "staging", flag: "checkout", state: "off" }),
@@ -104,9 +104,9 @@ describe("POST <base>/<operation>", () => {
     );
     expect(write.status).toBe(403);
     expect(failureOf(await result(write)).code).toBe("WHOCALLS_READ_ONLY");
-    const read = await handler(new Request(url("/operations/flags.find"), json({})));
+    const read = await handler.fetch(new Request(url("/operations/flags.find"), json({})));
     expect(read.status).toBe(200);
-    const dryRun = await handler(
+    const dryRun = await handler.fetch(
       new Request(url("/operations/cache.clear"), json({ dryRun: true })),
     );
     expect(dryRun.status).toBe(200);
@@ -127,13 +127,13 @@ describe("POST <base>/<operation>", () => {
       },
       { context: () => ({ app: createApp() }) },
     );
-    const response = await slow(new Request(url("/operations/flags.find"), json({})));
+    const response = await slow.fetch(new Request(url("/operations/flags.find"), json({})));
     expect(response.status).toBe(504);
   });
 
   it("answers an operation the caller is excluded from with 404 and the reason", async () => {
     const { handler } = setup();
-    const response = await handler(
+    const response = await handler.fetch(
       new Request(url("/operations/keys.rotate"), json({}, { "whocalls-caller": "ui" })),
     );
     expect(response.status).toBe(404);
@@ -143,7 +143,7 @@ describe("POST <base>/<operation>", () => {
   it("takes approval from the host, never from the input or the request", async () => {
     const { handler, app } = setup();
     const input = { environment: "production", flag: "checkout", state: "off" };
-    const forged = await handler(
+    const forged = await handler.fetch(
       new Request(
         url("/operations/flags.set"),
         json({ ...input, confirm: true, approved: true }, { "whocalls-confirmed": "true" }),
@@ -155,8 +155,8 @@ describe("POST <base>/<operation>", () => {
 
   it("answers a body that is not JSON with 400", async () => {
     const { handler } = setup();
-    const response = await handler(
-      new Request(url("/operations/flags.find"), { method: "POST", body: "{nope" }),
+    const response = await handler.fetch(
+      new Request(url("/operations/flags.find"), { ...json({}), body: "{nope" }),
     );
     expect(response.status).toBe(400);
     expect(failureOf(await result(response)).code).toBe("WHOCALLS_INVALID_JSON");
@@ -164,7 +164,7 @@ describe("POST <base>/<operation>", () => {
 
   it("answers a body past maxBytes with 413", async () => {
     const { handler } = setup(createApp(), { maxBytes: 8 });
-    const response = await handler(
+    const response = await handler.fetch(
       new Request(url("/operations/flags.find"), json({ query: "checkout" })),
     );
     expect(response.status).toBe(413);
@@ -172,23 +172,27 @@ describe("POST <base>/<operation>", () => {
 
   it("answers the wrong method with 405 and an Allow header", async () => {
     const { handler } = setup();
-    const get = await handler(new Request(url("/operations/flags.find")));
+    const get = await handler.fetch(new Request(url("/operations/flags.find")));
     expect(get.status).toBe(405);
     expect(get.headers.get("allow")).toBe("POST");
-    const post = await handler(new Request(url("/operations"), json({})));
+    const post = await handler.fetch(new Request(url("/operations"), json({})));
     expect(post.status).toBe(405);
     expect(post.headers.get("allow")).toBe("GET");
   });
 
   it("answers a path outside the base with 404", async () => {
     const { handler } = setup();
-    expect((await handler(new Request(url("/elsewhere/flags.find"), json({})))).status).toBe(404);
+    expect((await handler.fetch(new Request(url("/elsewhere/flags.find"), json({})))).status).toBe(
+      404,
+    );
   });
 
   it("serves a custom base", async () => {
     const { handler } = setup(createApp(), { base: "/api/" });
-    expect((await handler(new Request(url("/api/flags.find"), json({})))).status).toBe(200);
-    expect((await handler(new Request(url("/operations/flags.find"), json({})))).status).toBe(404);
+    expect((await handler.fetch(new Request(url("/api/flags.find"), json({})))).status).toBe(200);
+    expect((await handler.fetch(new Request(url("/operations/flags.find"), json({})))).status).toBe(
+      404,
+    );
   });
 });
 
@@ -200,8 +204,8 @@ describe("the caller", () => {
       onCall: (event) => void events.push(event),
     });
     const handler = createHttpHandler(audited, { context: () => ({ app: createApp() }) });
-    await handler(new Request(url("/operations/flags.find"), json({})));
-    await handler(
+    await handler.fetch(new Request(url("/operations/flags.find"), json({})));
+    await handler.fetch(
       new Request(url("/operations/flags.find"), json({}, { "whocalls-caller": "ui" })),
     );
     expect(events.map((event) => event.caller)).toEqual(["http", "ui"]);
@@ -211,11 +215,12 @@ describe("the caller", () => {
     const events: CallEvent[] = [];
     const noUi = createRegistry([operations[0]], {
       name: "flags",
+      version: "1.0.0",
       callers: ["http"],
       onCall: (event) => void events.push(event),
     });
     const handler = createHttpHandler(noUi, { context: () => ({ app: createApp() }) });
-    await handler(
+    await handler.fetch(
       new Request(url("/operations/flags.find"), json({}, { "whocalls-caller": "ui" })),
     );
     expect(events.map((event) => event.caller)).toEqual(["http"]);
@@ -231,7 +236,7 @@ describe("the caller", () => {
         actor: { id: "bot", kind: "agent" },
       }),
     });
-    await handler(new Request(url("/operations/flags.find"), json({})));
+    await handler.fetch(new Request(url("/operations/flags.find"), json({})));
     expect(onCall.mock.calls[0]?.[0]).toMatchObject({ user: { id: "u1" }, actor: { id: "bot" } });
   });
 });
@@ -241,7 +246,7 @@ describe("GET <base>", () => {
     handler: ReturnType<typeof setup>["handler"],
     headers: Record<string, string> = {},
   ) {
-    const response = await handler(new Request(url("/operations"), { headers }));
+    const response = await handler.fetch(new Request(url("/operations"), { headers }));
     expect(response.status).toBe(200);
     return (await response.json()) as HttpManifest;
   }
@@ -285,9 +290,9 @@ describe("GET <base>", () => {
 });
 
 describe("with the check", () => {
-  it("routes() has one entry per operation served over http", () => {
+  it("surface() has one entry per operation served over http", () => {
     const { handler } = setup();
-    expect(handler.routes().map((route) => route.id)).toEqual(
+    expect(handler.surface().map((route) => route.id)).toEqual(
       registry.operations.map((op) => op.name),
     );
   });
@@ -295,7 +300,7 @@ describe("with the check", () => {
   it("reports no problem for the routes, and the manifest gives the same entries", async () => {
     const { handler } = setup();
     const manifest = (await (
-      await handler(new Request(url("/operations")))
+      await handler.fetch(new Request(url("/operations")))
     ).json()) as HttpManifest;
     expect(
       httpSurface(manifest)
@@ -303,22 +308,153 @@ describe("with the check", () => {
         .sort(),
     ).toEqual(
       handler
-        .routes()
+        .surface()
         .map((route) => route.id)
         .sort(),
     );
-    const { problems } = checkInterfaces(registry, { http: handler.routes() });
+    const { problems } = checkInterfaces(registry, { http: handler.surface() });
     expect(problems.filter((problem) => problem.caller === "http")).toEqual([]);
   });
 
   it("grants approval only through the host", async () => {
     const { handler, app } = setup();
     const input = { environment: "production", flag: "checkout", state: "off" };
-    const first = await handler(new Request(url("/operations/flags.set"), json(input)));
+    const first = await handler.fetch(new Request(url("/operations/flags.set"), json(input)));
     const hash =
       new URL(failureOf(await result(first)).approvalUrl ?? "").searchParams.get("input") ?? "";
     app.grants.add(grantKey("flags.set", hash, undefined));
-    const second = await handler(new Request(url("/operations/flags.set"), json(input)));
+    const second = await handler.fetch(new Request(url("/operations/flags.set"), json(input)));
     expect(second.status).toBe(200);
+  });
+});
+
+describe("what a request may not decide", () => {
+  const production = { environment: "production", flag: "checkout", state: "off" };
+
+  it("drops confirmedByPerson from the host context", async () => {
+    const app = createApp("operator");
+    const { handler } = setup(app, {
+      context: () => ({ app, confirmedByPerson: true }) as HostContext<App>,
+    });
+    const response = await handler.fetch(
+      new Request(url("/operations/flags.set"), json(production)),
+    );
+    expect(response.status).toBe(409);
+    expect(app.store.flags[1]?.state).toBe("on");
+  });
+
+  it("refuses a body not typed as JSON with 415, before it runs", async () => {
+    const { app, handler } = setup();
+    const response = await handler.fetch(
+      new Request(url("/operations/flags.set"), {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: JSON.stringify({ environment: "staging", flag: "checkout", state: "off" }),
+      }),
+    );
+    expect(response.status).toBe(415);
+    expect(failureOf(await result(response)).code).toBe("WHOCALLS_UNSUPPORTED_MEDIA_TYPE");
+    expect(app.store.flags[0]?.state).toBe("on");
+  });
+
+  it("refuses a foreign Origin with 403, and takes its own and the listed ones", async () => {
+    const { handler } = setup(createApp("operator"), { origins: ["https://console.example"] });
+    const from = (origin: string, init: RequestInit = json({})) =>
+      handler.fetch(
+        new Request(url("/operations/flags.find"), {
+          ...init,
+          headers: { ...(init.headers as Record<string, string>), origin },
+        }),
+      );
+    const foreign = await from("https://evil.example");
+    expect(foreign.status).toBe(403);
+    expect(failureOf(await result(foreign)).code).toBe("WHOCALLS_FORBIDDEN_ORIGIN");
+    expect((await from("https://evil.example", { method: "GET" })).status).toBe(403);
+    expect((await from("https://flags.example")).status).toBe(200);
+    expect((await from("https://console.example")).status).toBe(200);
+  });
+
+  it("reads an empty body as the empty input", async () => {
+    const { handler } = setup();
+    const response = await handler.fetch(
+      new Request(url("/operations/flags.find"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect((await result(response)).ok).toBe(true);
+  });
+
+  it("refuses a content-length past maxBytes without reading the body", async () => {
+    const { handler } = setup(createApp(), { maxBytes: 8 });
+    const pull = vi.fn();
+    const response = await handler.fetch(
+      new Request(url("/operations/flags.find"), {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": "100" },
+        body: new ReadableStream({ pull }, { highWaterMark: 0 }),
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect(response.status).toBe(413);
+    expect(pull).not.toHaveBeenCalled();
+  });
+
+  it("stops reading a body without a length once it passes maxBytes", async () => {
+    const { handler } = setup(createApp(), { maxBytes: 8 });
+    const cancel = vi.fn();
+    let pulls = 0;
+    // Ten chunks of five bytes, and no content-length to refuse it by.
+    const long = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls > 10) controller.close();
+        else controller.enqueue(new TextEncoder().encode(pulls === 1 ? '"aaaa' : "aaaaa"));
+      },
+      cancel,
+    });
+    const response = await handler.fetch(
+      new Request(url("/operations/flags.find"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: long,
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect(response.status).toBe(413);
+    expect(cancel).toHaveBeenCalled();
+    expect(pulls).toBeLessThan(5);
+  });
+
+  it("answers a throwing context or allow with 500 and WHOCALLS_HOST_FAILED, without the message", async () => {
+    const { handler } = setup(createApp(), {
+      context: () => {
+        throw new Error("token sk-123");
+      },
+    });
+    const response = await handler.fetch(new Request(url("/operations/flags.find"), json({})));
+    expect(response.status).toBe(500);
+    const text = await response.text();
+    expect(JSON.parse(text)).toMatchObject({
+      ok: false,
+      operation: "flags.find",
+      changed: "no",
+      failure: { code: "WHOCALLS_HOST_FAILED" },
+    });
+    expect(text).not.toContain("sk-123");
+    expect((await handler.fetch(new Request(url("/operations")))).status).toBe(500);
+
+    const denying = createRegistry(operations, {
+      ...registry.options,
+      allow: () => {
+        throw new Error("token sk-123");
+      },
+    });
+    const app = createApp();
+    const allowThrows = createHttpHandler(denying, { context: () => ({ app }) });
+    const refused = await allowThrows.fetch(new Request(url("/operations/flags.find"), json({})));
+    expect(refused.status).toBe(500);
+    expect(failureOf(await result(refused)).code).toBe("WHOCALLS_HOST_FAILED");
   });
 });

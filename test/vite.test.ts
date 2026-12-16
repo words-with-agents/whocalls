@@ -56,7 +56,7 @@ describe("whocallsUi", () => {
 describe("with the check", () => {
   async function http() {
     const manifest = (await (
-      await handler(
+      await handler.fetch(
         new Request("https://flags.example/operations", { headers: { "whocalls-caller": "ui" } }),
       )
     ).json()) as HttpManifest;
@@ -65,7 +65,7 @@ describe("with the check", () => {
 
   it("reports no problem for a UI that calls every operation it is served, one per file", async () => {
     const ui = uiSurface(scanClientCalls({ root, include: ["complete"] }));
-    const { problems } = checkInterfaces(registry, { http: handler.routes(), ui });
+    const { problems } = checkInterfaces(registry, { http: handler.surface(), ui });
     expect(
       problems.filter((problem) => problem.caller === "ui" || problem.caller === "http"),
     ).toEqual([]);
@@ -74,7 +74,7 @@ describe("with the check", () => {
 
   it("reports a UI file that calls an operation the registry does not have", () => {
     const ui = uiSurface(scanClientCalls({ root, include: ["complete", "unknown"] }));
-    const { problems } = checkInterfaces(registry, { http: handler.routes(), ui });
+    const { problems } = checkInterfaces(registry, { http: handler.surface(), ui });
     expect(problems.filter((problem) => problem.caller === "ui")).toEqual([
       expect.objectContaining({
         code: "UNKNOWN_OPERATION",

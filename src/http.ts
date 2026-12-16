@@ -1,32 +1,38 @@
-import type { HttpManifest } from "./interfaces.ts";
-import type { CallContext, Failure, Result } from "./operation.ts";
-import type { Registry } from "./registry.ts";
+import {
+  CALLER_HEADER,
+  callContext,
+  foreignOrigin,
+  HostFailure,
+  hostStep,
+  jsonSchemaOf,
+  refusal,
+  type HostContext,
+} from "./adapter.ts";
 import type { SurfaceEntry } from "./check.ts";
+import type { HttpManifest } from "./interfaces.ts";
+import type { Failure, Result } from "./operation.ts";
+import type { Registry } from "./registry.ts";
 
 export interface HttpOptions<App> {
   /** Where the routes live. Defaults to `/operations`. */
   base?: string;
   /**
    * The host's context for this request: who is asking, and whether the call is read-only.
-   * It cannot set `confirmedByPerson`: approval comes from `approval.check`, never from a request.
+   * Authentication runs before `fetch`; permissions load here. `confirmedByPerson` is dropped:
+   * approval comes from `approval.check`, never from a request.
    */
-  context(
-    request: Request,
-  ):
-    | Omit<CallContext<App>, "caller" | "confirmedByPerson">
-    | Promise<Omit<CallContext<App>, "caller" | "confirmedByPerson">>;
+  context(request: Request): HostContext<App> | Promise<HostContext<App>>;
+  /** Origins a browser may call from besides the handler's own. Requests without an `Origin` header pass. */
+  origins?: string[];
   /** Largest request body in bytes. Defaults to 1 MiB. */
   maxBytes?: number;
 }
 
 export interface HttpHandler {
-  (request: Request): Promise<Response>;
-  /** One entry per operation served over HTTP, for `checkInterfaces`. */
-  routes(): SurfaceEntry[];
+  fetch(request: Request): Promise<Response>;
+  /** One entry per operation served over HTTP, for `checkInterfaces`. It ignores `allow` and read-only mode. */
+  surface(): SurfaceEntry[];
 }
-
-/** The header a UI sends so its calls count as the `ui` caller. */
-export const CALLER_HEADER = "whocalls-caller";
 
 const STATUS: Record<string, number> = {
   WHOCALLS_INVALID_INPUT: 400,
@@ -52,43 +58,54 @@ export function createHttpHandler<App>(
     status: number,
     failure: Failure,
     headers?: Record<string, string>,
-  ) => respond({ ok: false, operation, changed: "no", failure, durationMs: 0 }, status, headers);
+  ) => respond(refusal(operation, failure), status, headers);
 
-  async function callContext(request: Request): Promise<CallContext<App>> {
+  async function contextOf(request: Request) {
     const caller =
       request.headers.get(CALLER_HEADER) === "ui" && registry.options.callers.includes("ui")
         ? "ui"
         : "http";
-    return { signal: request.signal, ...(await options.context(request)), caller };
+    return callContext(await options.context(request), caller, request.signal);
   }
 
   async function manifest(request: Request): Promise<Response> {
-    const ctx = await callContext(request);
+    const listed = await hostStep("", async () => registry.list(await contextOf(request)));
+    if (listed instanceof HostFailure) return respond(listed.result, 500);
     const body: HttpManifest = {
       name: registry.options.name,
-      operations: registry.list(ctx).map((op) => ({
+      operations: listed.map((op) => ({
         name: op.name,
         kind: op.kind,
         summary: op.summary,
         description: op.description,
-        inputSchema: op.input["~standard"].jsonSchema.input({ target: "draft-2020-12" }),
+        inputSchema: jsonSchemaOf(op),
       })),
     };
     return Response.json(body);
   }
 
   async function run(request: Request, name: string): Promise<Response> {
-    const text = await request.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+    // A form or a no-cors fetch from another site cannot send this type without a preflight.
+    const type = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    if (type !== "application/json") {
+      return refuse(name, 415, {
+        code: "WHOCALLS_UNSUPPORTED_MEDIA_TYPE",
+        why: `The request body is ${type ? `\`${type}\`` : "untyped"}, and operations take JSON.`,
+        fix: "Send `content-type: application/json`.",
+      });
+    }
+    const text = await readBody(request, maxBytes);
+    if (text === undefined) {
       return refuse(name, 413, {
         code: "WHOCALLS_BODY_TOO_LARGE",
         why: `The request body is larger than ${maxBytes} bytes.`,
         fix: "Send a smaller input.",
       });
     }
-    let input: unknown;
+    let input: unknown = {};
     try {
-      input = JSON.parse(text);
+      // An empty body is the empty input, as on MCP and the CLI.
+      if (text !== "") input = JSON.parse(text);
     } catch {
       return refuse(name, 400, {
         code: "WHOCALLS_INVALID_JSON",
@@ -96,35 +113,62 @@ export function createHttpHandler<App>(
         fix: "Send the operation's input as a JSON body.",
       });
     }
-    const result = await registry.call(name, input, await callContext(request));
+    const called = await hostStep(name, async () =>
+      registry.call(name, input, await contextOf(request)),
+    );
+    const result = called instanceof HostFailure ? called.result : called;
     return respond(result, result.ok ? 200 : (STATUS[result.failure.code] ?? 500));
   }
 
-  const handler = async (request: Request): Promise<Response> => {
-    const path = new URL(request.url).pathname.replace(/\/$/, "");
-    if (path === base) {
-      if (request.method === "GET") return manifest(request);
-      return refuse("", 405, methodFailure("GET"), { allow: "GET" });
-    }
-    if (!path.startsWith(`${base}/`)) {
-      return refuse("", 404, {
-        code: "WHOCALLS_UNKNOWN_ROUTE",
-        why: `${path} is not under ${base}.`,
-        fix: `Call POST ${base}/<operation name>, or GET ${base} for the list.`,
-      });
-    }
-    const name = path.slice(base.length + 1);
-    if (request.method !== "POST")
-      return refuse(name, 405, methodFailure("POST"), { allow: "POST" });
-    return run(request, name);
-  };
+  return {
+    async fetch(request) {
+      const origin = foreignOrigin(request, options.origins);
+      if (origin !== undefined) {
+        return refuse("", 403, {
+          code: "WHOCALLS_FORBIDDEN_ORIGIN",
+          why: `A page on ${origin} may not call these operations.`,
+          fix: "Call from the server's own origin, or add this origin to `origins`.",
+        });
+      }
+      const path = new URL(request.url).pathname.replace(/\/$/, "");
+      if (path === base) {
+        if (request.method === "GET") return manifest(request);
+        return refuse("", 405, methodFailure("GET"), { allow: "GET" });
+      }
+      if (!path.startsWith(`${base}/`)) {
+        return refuse("", 404, {
+          code: "WHOCALLS_UNKNOWN_ROUTE",
+          why: `${path} is not under ${base}.`,
+          fix: `Call POST ${base}/<operation name>, or GET ${base} for the list.`,
+        });
+      }
+      const name = path.slice(base.length + 1);
+      if (request.method !== "POST")
+        return refuse(name, 405, methodFailure("POST"), { allow: "POST" });
+      return run(request, name);
+    },
 
-  return Object.assign(handler, {
-    routes: (): SurfaceEntry[] =>
+    surface: () =>
       registry.operations
         .filter((op) => op.exclude?.http === undefined)
         .map((op) => ({ id: op.name, operations: [op.name] })),
-  });
+  };
+}
+
+/** The body as text, or `undefined` past `maxBytes`, counted before and while reading. */
+async function readBody(request: Request, maxBytes: number): Promise<string | undefined> {
+  if (Number(request.headers.get("content-length")) > maxBytes) return undefined;
+  if (!request.body) return "";
+  const decoder = new TextDecoder();
+  let size = 0;
+  let text = "";
+  for await (const chunk of request.body) {
+    size += chunk.byteLength;
+    // Leaving the loop cancels the stream, so a sender with no or a false length stops here.
+    if (size > maxBytes) return undefined;
+    text += decoder.decode(chunk, { stream: true });
+  }
+  return text + decoder.decode();
 }
 
 function methodFailure(allowed: "GET" | "POST"): Failure {
