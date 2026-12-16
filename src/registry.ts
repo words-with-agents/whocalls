@@ -10,6 +10,7 @@ import {
   type Operation,
   type Result,
   type RunContext,
+  type Verdict,
 } from "./operation.ts";
 
 export interface ApprovalRequest<App = unknown> {
@@ -36,8 +37,8 @@ export interface RegistryOptions<App = unknown> {
   version: string;
   /** The interfaces this tool serves. An operation must be reachable or excluded on each. */
   callers: Caller[];
-  /** Runs before every operation's own `allow`. */
-  allow?(ctx: CallContext<App>, operation: Operation<App>): true | { needs: string };
+  /** Runs before every operation's own `allow`. It may be async. */
+  allow?(ctx: CallContext<App>, operation: Operation<App>): Verdict | Promise<Verdict>;
   approval?: {
     /** True when a person approved this exact request. The host stores and consumes grants. */
     check(request: ApprovalRequest<App>): boolean | Promise<boolean>;
@@ -54,7 +55,7 @@ export interface Registry<App = unknown, Ops extends readonly Operation[] = read
   readonly options: RegistryOptions<App>;
   call(name: string, input: unknown, ctx: CallContext<App>): Promise<Result>;
   /** The operations served to `ctx.caller` that `allow` permits without input. */
-  list(ctx: CallContext<App>): Operation<App>[];
+  list(ctx: CallContext<App>): Promise<Operation<App>[]>;
   get(name: string): Ops[number] | undefined;
 }
 
@@ -85,10 +86,14 @@ export function createRegistry<const Ops extends readonly Operation[]>(
   assertDefinitions(operations, options);
   const byName = new Map<string, Operation<App>>(operations.map((op) => [op.name, op]));
 
-  function allowed(ctx: CallContext<App>, op: Operation<App>, input?: unknown) {
-    const verdict = options.allow?.(ctx, op) ?? true;
+  async function allowed(
+    ctx: CallContext<App>,
+    op: Operation<App>,
+    input?: unknown,
+  ): Promise<Verdict> {
+    const verdict = (await options.allow?.(ctx, op)) ?? true;
     if (verdict !== true) return verdict;
-    return input === undefined ? (op.allow?.(ctx) ?? true) : (op.allow?.(ctx, input) ?? true);
+    return (await (input === undefined ? op.allow?.(ctx) : op.allow?.(ctx, input))) ?? true;
   }
 
   async function call(
@@ -170,7 +175,7 @@ export function createRegistry<const Ops extends readonly Operation[]>(
       });
     }
 
-    const verdict = allowed(ctx, op, value);
+    const verdict = await allowed(ctx, op, value);
     if (verdict !== true) {
       return fail("no", {
         code: "WHOCALLS_NOT_ALLOWED",
@@ -274,13 +279,16 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     operations,
     options,
     call: (name, input, ctx) => call(name, input, ctx),
-    list: (ctx) =>
-      [...byName.values()].filter(
+    async list(ctx) {
+      const served = [...byName.values()].filter(
         (op) =>
           exclusionOf(op, ctx.caller) === undefined &&
-          !(ctx.readOnly && op.kind !== "read" && !op.readOnlyWhen) &&
-          allowed(ctx, op) === true,
-      ),
+          !(ctx.readOnly && op.kind !== "read" && !op.readOnlyWhen),
+      );
+      // Side by side: an async `allow` may look permissions up once per operation.
+      const verdicts = await Promise.all(served.map((op) => allowed(ctx, op)));
+      return served.filter((_, i) => verdicts[i] === true);
+    },
     get: (name) => operations.find((op) => op.name === name),
   };
 }

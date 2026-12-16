@@ -346,7 +346,7 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
       // The help lists what this person may run, as tools/list and the manifest do.
       const listed = await hostStep("", async () => {
         const ctx = callContext(await options.context(), "cli", undefined);
-        return registry.list(readOnly ? { ...ctx, readOnly } : ctx);
+        return await registry.list(readOnly ? { ...ctx, readOnly } : ctx);
       });
       if (listed instanceof HostFailure) return show(out, listed.result);
       out.write(rootHelp(words, new Set(listed.map((op) => op.name))));

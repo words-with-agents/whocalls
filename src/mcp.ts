@@ -254,7 +254,7 @@ export function createMcpServer<App>(
       const query = args.query ?? "";
       if (typeof query !== "string") return invalidArgument(name, "", "query", "a string");
       const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-      const operations = listedCatalog(ctx)
+      const operations = (await listedCatalog(ctx))
         .filter((candidate) => {
           const text = `${candidate.name} ${candidate.summary}`.toLowerCase();
           return words.every((word) => text.includes(word));
@@ -265,7 +265,7 @@ export function createMcpServer<App>(
 
     const target = args.name;
     if (typeof target !== "string") return invalidArgument(name, "", "name", "a string");
-    const found = listedCatalog(ctx).find((candidate) => candidate.name === target);
+    const found = (await listedCatalog(ctx)).find((candidate) => candidate.name === target);
     if (name === CATALOG_TOOLS.describe) {
       if (!found) return answer(notInCatalog(target), approval);
       const { kind, summary, description } = found;
@@ -279,8 +279,8 @@ export function createMcpServer<App>(
     return answer(await registry.call(target, input, { ...ctx, readOnly }), approval);
   }
 
-  function listedCatalog(ctx: CallContext<App>): Operation<App>[] {
-    return registry.list(ctx).filter((op) => op.mcp && "catalog" in op.mcp);
+  async function listedCatalog(ctx: CallContext<App>): Promise<Operation<App>[]> {
+    return (await registry.list(ctx)).filter((op) => op.mcp && "catalog" in op.mcp);
   }
 
   async function respond(
@@ -403,7 +403,7 @@ export function createMcpServer<App>(
 
   async function toolsFor(request: Request | undefined): Promise<McpTool[]> {
     const ctx = await contextOf(request);
-    return toolsOf(registry.list(ctx), ctx.readOnly === true);
+    return toolsOf(await registry.list(ctx), ctx.readOnly === true);
   }
 
   return {

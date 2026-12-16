@@ -463,32 +463,62 @@ describe("onCall", () => {
 });
 
 describe("registry.list and registry.get", () => {
-  const names = (ctx: CallContext<App>) => registry.list(ctx).map((op) => op.name);
+  const names = async (ctx: CallContext<App>) => (await registry.list(ctx)).map((op) => op.name);
 
-  it("lists what the caller is served and allowed", () => {
-    expect(names(operator({ caller: "mcp" }))).toEqual(["flags.find", "flags.set", "flags.export"]);
-    expect(names(operator({ caller: "ui" }))).toEqual([
+  it("lists what the caller is served and allowed", async () => {
+    expect(await names(operator({ caller: "mcp" }))).toEqual([
+      "flags.find",
+      "flags.set",
+      "flags.export",
+    ]);
+    expect(await names(operator({ caller: "ui" }))).toEqual([
       "flags.find",
       "flags.set",
       "notices.post",
       "flags.export",
       "cache.clear",
     ]);
-    expect(names(operator({ caller: "cli", app: createApp("viewer") }))).toEqual([
+    expect(await names(operator({ caller: "cli", app: createApp("viewer") }))).toEqual([
       "flags.find",
       "flags.export",
     ]);
-    expect(names(operator({ caller: "cli", actor: { id: "a", kind: "agent" } }))).not.toContain(
-      "keys.rotate",
-    );
+    expect(
+      await names(operator({ caller: "cli", actor: { id: "a", kind: "agent" } })),
+    ).not.toContain("keys.rotate");
   });
 
-  it("hides writes in read-only mode unless readOnlyWhen can make them read-only", () => {
-    expect(names(operator({ readOnly: true }))).toEqual([
+  it("hides writes in read-only mode unless readOnlyWhen can make them read-only", async () => {
+    expect(await names(operator({ readOnly: true }))).toEqual([
       "flags.find",
       "flags.export",
       "cache.clear",
     ]);
+  });
+
+  it("awaits an async allow, and list and call agree on it", async () => {
+    const lookups: string[] = [];
+    const looked = createRegistry(operations, {
+      ...registry.options,
+      // A section grant that has to be looked up, as in a host that reads it from a database.
+      allow: async (ctx, op) => {
+        lookups.push(op.name);
+        await Promise.resolve();
+        return op.kind === "read" || ctx.user?.id === "u1" ? true : { needs: "the flags section" };
+      },
+    });
+    const stranger = operator({ caller: "http", user: { id: "u2" } });
+    expect((await looked.list(stranger)).map((op) => op.name)).toEqual([
+      "flags.find",
+      "flags.export",
+    ]);
+    expect(lookups).toContain("flags.set");
+    const set = { environment: "staging", flag: "checkout", state: "off" };
+    expect(failure(await looked.call("flags.set", set, stranger)).failure.needs).toBe(
+      "the flags section",
+    );
+    expect(success(await looked.call("flags.set", set, operator({ caller: "http" }))).ok).toBe(
+      true,
+    );
   });
 
   it("gets an operation by name", () => {

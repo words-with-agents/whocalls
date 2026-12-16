@@ -54,6 +54,9 @@ export type Result<Output = unknown> =
       durationMs: number;
     };
 
+/** What `allow` answers: `true`, or what the caller lacks. */
+export type Verdict = true | { needs: string };
+
 export type McpEntry = { tool: string; title: string } | { via: string } | { catalog: true };
 
 // A method signature keeps the parameter bivariant, so an operation with a typed input still
@@ -72,8 +75,8 @@ export interface OperationDefinition<App, Input, Output, Accepts = Input> {
   run(input: Input, ctx: RunContext<App>): Output | Promise<Output>;
   /** One sentence on what happened, for people and models. Required for write and destructive. */
   report?(output: Output, input: Input): string;
-  /** Called with no input to list, with the input to call. Return `true`, or what the caller lacks. */
-  allow?(ctx: CallContext<App>, input?: Input): true | { needs: string };
+  /** Called with no input to list, with the input to call. Return `true`, or what the caller lacks. It may be async, to read permissions it has to look up. */
+  allow?(ctx: CallContext<App>, input?: Input): Verdict | Promise<Verdict>;
   /** `"person"`, or a predicate on the input, for operations a person must approve outside the model. */
   approval?: "person" | InputPredicate<Input>;
   /** A call with this input writes nothing, such as a dry run. */

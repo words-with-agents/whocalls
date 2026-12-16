@@ -58,8 +58,8 @@ interface OperationDefinition<App, Input, Output, Accepts = Input> {
   run(input: Input, ctx: RunContext<App>): Output | Promise<Output>;
   /** One sentence on what happened, for people and models. Required for write and destructive. */
   report?(output: Output, input: Input): string;
-  /** Called with no input to list, with the input to call. Return `true`, or what the caller lacks. */
-  allow?(ctx: CallContext<App>, input?: Input): true | { needs: string };
+  /** Called with no input to list, with the input to call. Return `true`, or what the caller lacks. May be async. */
+  allow?(ctx: CallContext<App>, input?: Input): Verdict | Promise<Verdict>; // Verdict = true | { needs: string }
   /** `"person"`, or a predicate on the input, for operations a person must approve outside the model. */
   approval?: "person" | ((input: Input) => boolean);
   /** A call with this input writes nothing, such as a dry run. */
@@ -87,7 +87,7 @@ interface RegistryOptions<App> {
   /** The interfaces this tool serves. An operation must be reachable or excluded on each. */
   callers: Caller[];
   /** Runs before every operation's own `allow`. */
-  allow?(ctx: CallContext<App>, operation: Operation<App>): true | { needs: string };
+  allow?(ctx: CallContext<App>, operation: Operation<App>): Verdict | Promise<Verdict>;
   approval?: {
     /** True when a person approved this exact request. The host stores and consumes grants. */
     check(request: ApprovalRequest<App>): boolean | Promise<boolean>;
@@ -156,7 +156,7 @@ interface RunContext<App> extends CallContext<App> {
 }
 
 registry.call(name: string, input: unknown, ctx: CallContext<App>): Promise<Result>;
-registry.list(ctx: CallContext<App>): Operation<App>[]; // served to ctx.caller, allowed, and under readOnly only reads and operations with readOnlyWhen
+registry.list(ctx: CallContext<App>): Promise<Operation<App>[]>; // served to ctx.caller, allowed, and under readOnly only reads and operations with readOnlyWhen
 registry.get(name: string): Operation<App> | undefined;
 registry.operations: readonly Operation<App>[];
 registry.options: RegistryOptions<App>;
@@ -175,7 +175,7 @@ The pipeline, in order. The first failing step returns its failure.
 7. Run, with `ctx.signal` joined with the timeout. A timeout gives `WHOCALLS_TIMEOUT` with the elapsed time and the limit. Any other throw gives `WHOCALLS_FAILED`, or the thrown `OperationError`'s own code, why and fix.
 8. Report: `report(output, input)` becomes `message`. A throwing `report` gives `WHOCALLS_FAILED` with the `changed` of a throwing handler, since the handler already ran.
 
-`registry.call` throws only when host code it runs before the handler throws: `allow` or `approval.check`. `allow` and `list` stay synchronous, so a host loads permissions in its adapter's `context()` and `allow` reads them from the context. Authentication, and its 401, runs in the host before `fetch`.
+`registry.call` throws only when host code it runs before the handler throws: `allow` or `approval.check`. `allow` may be async, for a host whose permissions need a lookup, such as a section grant in a database, so `list` is async and every adapter awaits it: `tools/list`, the manifest and CLI help. `list` runs `allow` for the listed operations side by side, and `call` runs the same `allow`, so for one context the list and the call agree. A host that already holds the permissions loads them in its adapter's `context()` and returns a plain verdict. Authentication, and its 401, runs in the host before `fetch`.
 
 ### Adapters
 

@@ -69,7 +69,7 @@ export function createHttpHandler<App>(
   }
 
   async function manifest(request: Request): Promise<Response> {
-    const listed = await hostStep("", async () => registry.list(await contextOf(request)));
+    const listed = await hostStep("", async () => await registry.list(await contextOf(request)));
     if (listed instanceof HostFailure) return respond(listed.result, 500);
     const body: HttpManifest = {
       name: registry.options.name,

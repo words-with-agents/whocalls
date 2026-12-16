@@ -41,6 +41,6 @@ export const readOnly = await registry.call(
   { environment: "staging", flag: "checkout", state: "on" },
   { ...person, readOnly: true },
 );
-export const listed = registry
-  .list({ caller: "mcp", app, user: { id: "maxi" }, readOnly: true })
-  .map((op) => op.name);
+export const listed = (
+  await registry.list({ caller: "mcp", app, user: { id: "maxi" }, readOnly: true })
+).map((op) => op.name);

@@ -12,6 +12,7 @@ export {
   type OperationDefinition,
   type Result,
   type RunContext,
+  type Verdict,
 } from "./operation.ts";
 export {
   createRegistry,

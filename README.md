@@ -442,9 +442,9 @@ export const readOnly = await registry.call(
   { environment: "staging", flag: "checkout", state: "on" },
   { ...person, readOnly: true },
 );
-export const listed = registry
-  .list({ caller: "mcp", app, user: { id: "maxi" }, readOnly: true })
-  .map((op) => op.name);
+export const listed = (
+  await registry.list({ caller: "mcp", app, user: { id: "maxi" }, readOnly: true })
+).map((op) => op.name);
 ```
 
 <!-- output: calls.alreadyOff -->
@@ -494,7 +494,7 @@ The HTTP adapter adds failures of its own, in the same shape: 400 `WHOCALLS_INVA
 
 ## Read-only mode and `allow`
 
-`allow` is one boundary for every interface. The registry's `allow` runs first, then the operation's own, when an adapter lists operations and again on every call, including a call to an operation the list hid. It returns `true` or `{ needs }`, and it is synchronous, so load permissions in `context()` and read them from `ctx`.
+`allow` is one boundary for every interface. The registry's `allow` runs first, then the operation's own, when an adapter lists operations and again on every call, including a call to an operation the list hid. It returns `true` or `{ needs }`, or a promise of one when the permissions need a lookup, so `registry.list(ctx)` is async and every adapter awaits it. Load what you can in `context()` and read it from `ctx`.
 
 Read-only mode is one filter in the same place. A call with `readOnly: true` refuses every operation whose kind is not `read`, unless its `readOnlyWhen(input)` is true, as in a dry run. The list drops the same operations, so list and call agree:
 

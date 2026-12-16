@@ -256,7 +256,9 @@ describe("GET <base>", () => {
     const body = await manifest(handler);
     const ctx = { caller: "http", app, user: { id: "u1" } };
     expect(body.name).toBe("flags");
-    expect(body.operations.map((op) => op.name)).toEqual(registry.list(ctx).map((op) => op.name));
+    expect(body.operations.map((op) => op.name)).toEqual(
+      (await registry.list(ctx)).map((op) => op.name),
+    );
     expect(body.operations[0]).toMatchObject({
       name: "flags.find",
       kind: "read",
