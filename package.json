@@ -1,6 +1,6 @@
 {
   "name": "whocalls",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "One list of operations for a CLI, an MCP server, an HTTP API and a UI, with a check that fails when an interface is left out without a written reason.",
   "keywords": [
     "agent",
