@@ -61,6 +61,7 @@ const manifest: HttpManifest = {
     description: op.description,
     inputSchema: {},
   })),
+  denied: [],
 };
 const scan: ClientScan = {
   "src/pages/flags.vue": ["flags.find", "flags.set", "flags.find"],

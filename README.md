@@ -527,6 +527,24 @@ Read-only mode is one filter in the same place. A call with `readOnly: true` ref
 
 Set `readOnly` in the `context` of an adapter, or pass `--read-only` to the CLI. MCP does not list write tools in read-only mode.
 
+### Why a tool is missing
+
+When a model finds no tool for a job, `allow` or read-only mode is usually why: a context with no signed-in user, or without the role a write needs, gets no write tools. `registry.denied(ctx)` names each operation `list` leaves out for that context, with the `needs` its refusal gives. Every interface says the same:
+
+- The MCP server adds the list to its `initialize` and `server/discover` instructions, after your own, so the model can tell the person what to ask for. The server above, with no `user` in its context, would say:
+
+  ```text
+  Find flags before you set one.
+
+  Not listed for this session:
+  - set_flag: needs a signed-in user.
+  ```
+
+- `describe_operation` and the catalog runners answer a hidden catalog operation with `WHOCALLS_NOT_ALLOWED` and its `needs`, and a name that is not in the catalog with `WHOCALLS_NOT_IN_CATALOG`.
+- The HTTP manifest has `denied` next to `operations`: the same entries, each with `needs`.
+
+A host whose `context()` leaves `user` out for an unauthenticated request sees every write in that list, which is the first thing to check when write tools vanish.
+
 ## The check
 
 `checkInterfaces` compares the registry with what each interface serves, in both directions. Put it in a test. Each adapter has a `surface()` that lists what it serves, without running anything:

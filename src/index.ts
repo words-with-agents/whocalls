@@ -19,6 +19,7 @@ export {
   createRegistry,
   type ApprovalRequest,
   type CallEvent,
+  type Denied,
   type OperationInput,
   type OperationName,
   type OperationOutput,

@@ -266,6 +266,19 @@ describe("GET <base>", () => {
     });
   });
 
+  it("names what this caller is refused, and what it needs", async () => {
+    const { handler } = setup(createApp("viewer"));
+    const body = await manifest(handler);
+    expect(body.operations.map((op) => op.name)).toEqual(["flags.find", "flags.export"]);
+    expect(body.denied.map(({ name, needs }) => [name, needs])).toEqual([
+      ["flags.set", "the operator role"],
+      ["notices.post", "the operator role"],
+      ["cache.clear", "the operator role"],
+      ["keys.rotate", "the operator role"],
+    ]);
+    expect(body.denied[0]).toMatchObject({ kind: "write", inputSchema: { type: "object" } });
+  });
+
   it("hides what the caller cannot call: ui does not see keys.rotate, a viewer sees reads", async () => {
     const { handler } = setup();
     expect((await manifest(handler)).operations.map((op) => op.name)).toContain("keys.rotate");

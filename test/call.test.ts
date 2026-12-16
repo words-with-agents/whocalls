@@ -537,6 +537,28 @@ describe("registry.list and registry.get", () => {
     );
   });
 
+  it("names what list leaves out, and what the caller needs for each", async () => {
+    const denied = async (ctx: CallContext<App>) =>
+      (await registry.denied(ctx)).map(({ operation, needs }) => [operation.name, needs]);
+    const viewer = { caller: "http", app: createApp("viewer"), user: { id: "u2" } };
+    expect(await denied(viewer)).toEqual([
+      ["flags.set", "the operator role"],
+      ["notices.post", "the operator role"],
+      ["cache.clear", "the operator role"],
+      ["keys.rotate", "the operator role"],
+    ]);
+    // Read-only mode needs no allow to refuse, and a dry-runnable write stays listed.
+    expect(await denied({ ...operator({ caller: "http" }), readOnly: true })).toEqual([
+      ["flags.set", "a session that can write"],
+      ["notices.post", "a session that can write"],
+      ["keys.rotate", "a session that can write"],
+    ]);
+    const listed = await registry.list(viewer);
+    expect(listed.length + (await registry.denied(viewer)).length).toBe(
+      registry.operations.filter((op) => op.exclude?.http === undefined).length,
+    );
+  });
+
   it("gets an operation by name", () => {
     expect(registry.get("flags.set")?.kind).toBe("write");
     expect(registry.get("flags.nope")).toBeUndefined();

@@ -9,8 +9,8 @@ import {
   type HostContext,
 } from "./adapter.ts";
 import type { SurfaceEntry } from "./check.ts";
-import type { HttpManifest } from "./interfaces.ts";
-import type { Failure, Result } from "./operation.ts";
+import type { HttpManifest, HttpManifestOperation } from "./interfaces.ts";
+import type { Failure, Operation, Result } from "./operation.ts";
 import type { Registry } from "./registry.ts";
 
 export interface HttpOptions<App> {
@@ -69,17 +69,16 @@ export function createHttpHandler<App>(
   }
 
   async function manifest(request: Request): Promise<Response> {
-    const listed = await hostStep("", async () => await registry.list(await contextOf(request)));
-    if (listed instanceof HostFailure) return respond(listed.result, 500);
+    const found = await hostStep("", async () => {
+      const ctx = await contextOf(request);
+      return Promise.all([registry.list(ctx), registry.denied(ctx)]);
+    });
+    if (found instanceof HostFailure) return respond(found.result, 500);
+    const [listed, denied] = found;
     const body: HttpManifest = {
       name: registry.options.name,
-      operations: listed.map((op) => ({
-        name: op.name,
-        kind: op.kind,
-        summary: op.summary,
-        description: op.description,
-        inputSchema: jsonSchemaOf(op),
-      })),
+      operations: listed.map(manifestEntry),
+      denied: denied.map(({ operation, needs }) => ({ ...manifestEntry(operation), needs })),
     };
     return Response.json(body);
   }
@@ -155,6 +154,16 @@ export function createHttpHandler<App>(
       registry.operations
         .filter((op) => op.exclude?.http === undefined)
         .map((op) => ({ id: op.name, operations: [op.name] })),
+  };
+}
+
+function manifestEntry(op: Operation<never>): HttpManifestOperation {
+  return {
+    name: op.name,
+    kind: op.kind,
+    summary: op.summary,
+    description: op.description,
+    inputSchema: jsonSchemaOf(op),
   };
 }
 

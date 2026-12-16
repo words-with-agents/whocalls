@@ -56,10 +56,11 @@ export interface CliCommand {
   operation: string;
 }
 
-/** What `GET <base>` returns: the operations this caller may use. */
+/** What `GET <base>` returns: the operations this caller may use, and those it is refused with what it needs. */
 export interface HttpManifest {
   name: string;
   operations: HttpManifestOperation[];
+  denied: (HttpManifestOperation & { needs: string })[];
 }
 
 export interface HttpManifestOperation {

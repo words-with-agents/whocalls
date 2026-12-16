@@ -103,6 +103,83 @@ const listTools = async (server: McpServer) =>
   resultOf(await rpc(server, "tools/list")).tools as McpTool[];
 const toolNames = async (server: McpServer) => (await listTools(server)).map((tool) => tool.name);
 
+describe("what a caller does not see", () => {
+  const initialize = {
+    protocolVersion: "2025-11-25",
+    capabilities: {},
+    clientInfo: { name: "t", version: "0" },
+  };
+
+  it("names each hidden tool and what it needs, after the host's instructions", async () => {
+    const { server } = setup({ app: createApp("viewer") });
+    const response = await server.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: initialize,
+    });
+    expect(resultOf(response!).instructions).toBe(
+      "Find a flag before you set it.\n\nNot listed for this session:\n- set_flag: needs the operator role.",
+    );
+    const { body } = await modern(setup({ readOnly: true }).server, "server/discover");
+    expect(resultOf(body).instructions).toBe(
+      "Find a flag before you set it.\n\nNot listed for this session:\n- set_flag: needs a session that can write.",
+    );
+  });
+
+  it("says what a catalog operation needs when describe or a runner names it", async () => {
+    const purge = defineOperation()({
+      name: "cache.purge",
+      kind: "write",
+      description: "Purges the cache.",
+      input: toStandardJsonSchema(v.object({})),
+      run: () => ({}),
+      report: () => "Purged.",
+      mcp: { catalog: true },
+    });
+    const server = createMcpServer(
+      createRegistry([purge], { name: "cache", version: "1.0.0", callers: ["mcp"] }),
+      { context: () => ({ app: undefined, readOnly: true }) },
+    );
+    const response = await server.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "describe_operation", arguments: { name: "cache.purge" } },
+    });
+    expect(resultOf(response!).structuredContent).toMatchObject({
+      failure: {
+        code: "WHOCALLS_NOT_ALLOWED",
+        why: "cache.purge is a catalog operation this caller may not use.",
+        fix: "It needs a session that can write.",
+        needs: "a session that can write",
+      },
+    });
+    const unknown = await server.handle({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "describe_operation", arguments: { name: "cache.nope" } },
+    });
+    expect(resultOf(unknown!).structuredContent).toMatchObject({
+      failure: { code: "WHOCALLS_NOT_IN_CATALOG" },
+    });
+  });
+
+  it("adds nothing for a caller who sees every tool, and needs no host instructions", async () => {
+    const server = createMcpServer(registry, {
+      context: () => ({ app: createApp("operator"), user: { id: "u1" } }),
+    });
+    const response = await server.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: initialize,
+    });
+    expect(resultOf(response!)).not.toHaveProperty("instructions");
+  });
+});
+
 describe("handshake", () => {
   it("answers server/discover for 2026-07-28 over fetch", async () => {
     const { server } = setup();
@@ -114,7 +191,7 @@ describe("handshake", () => {
       capabilities: { tools: {} },
       instructions: "Find a flag before you set it.",
       ttlMs: 0,
-      cacheScope: "public",
+      cacheScope: "private",
       _meta: { "io.modelcontextprotocol/serverInfo": { name: "flags", version: "1.2.3" } },
     });
   });

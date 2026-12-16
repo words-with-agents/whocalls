@@ -116,8 +116,27 @@ export function createMcpServer<App>(
         ],
   );
   const serverInfo = { name: registry.options.name, version: registry.options.version };
-  const instructions =
-    options.instructions === undefined ? {} : { instructions: options.instructions };
+
+  /**
+   * The host's instructions, and the tools and catalog operations this caller does not see with
+   * what each needs: a model that finds no tool for a job otherwise cannot tell a missing
+   * permission from a missing feature.
+   */
+  async function instructionsFor(request: Request | undefined): Promise<{ instructions?: string }> {
+    const denied = (await registry.denied(await contextOf(request))).flatMap(
+      ({ operation, needs }) => {
+        const entry = operation.mcp;
+        if (!entry || "via" in entry) return [];
+        const name = "tool" in entry ? entry.tool : `${operation.name} (catalog)`;
+        return [`- ${name}: needs ${needs}.`];
+      },
+    );
+    const parts = [
+      ...(options.instructions === undefined ? [] : [options.instructions]),
+      ...(denied.length > 0 ? [`Not listed for this session:\n${denied.join("\n")}`] : []),
+    ];
+    return parts.length > 0 ? { instructions: parts.join("\n\n") } : {};
+  }
 
   async function contextOf(request: Request | undefined): Promise<CallContext<App>> {
     // Closing the response stream cancels an HTTP request in MCP, so the handler sees it.
@@ -257,7 +276,7 @@ export function createMcpServer<App>(
     if (typeof target !== "string") return invalidArgument(name, "", "name", "a string");
     const found = (await listedCatalog(ctx)).find((candidate) => candidate.name === target);
     if (name === CATALOG_TOOLS.describe) {
-      if (!found) return answer(notInCatalog(target), approval);
+      if (!found) return answer(await notListed(target, ctx), approval);
       const { kind, summary } = found;
       return data({
         name: target,
@@ -270,9 +289,23 @@ export function createMcpServer<App>(
 
     const input = args.input ?? {};
     if (!isRecord(input)) return invalidArgument(name, target, "input", "an object");
-    if (!found) return answer(notInCatalog(target), approval);
+    if (!found) return answer(await notListed(target, ctx), approval);
     const readOnly = name === CATALOG_TOOLS.runRead || ctx.readOnly;
     return answer(await registry.call(target, input, { ...ctx, readOnly }), approval, found);
+  }
+
+  /** Why a name is not a catalog operation this caller can use: what it needs, when it is one. */
+  async function notListed(name: string, ctx: CallContext<App>): Promise<Result> {
+    const denied = (await registry.denied(ctx)).find(
+      ({ operation }) => operation.name === name && operation.mcp && "catalog" in operation.mcp,
+    );
+    if (!denied) return notInCatalog(name);
+    return refusal(name, {
+      code: "WHOCALLS_NOT_ALLOWED",
+      why: `${name} is a catalog operation this caller may not use.`,
+      fix: `It needs ${denied.needs}.`,
+      needs: denied.needs,
+    });
   }
 
   async function listedCatalog(ctx: CallContext<App>): Promise<Operation<App>[]> {
@@ -307,7 +340,7 @@ export function createMcpServer<App>(
     try {
       outcome = await dispatch(method, params, session, request);
     } catch {
-      // Only tools/list gets here: a call turns a throwing host into a failed Result. The
+      // Only tools/list and the instructions get here: a call turns a throwing host into a failed Result. The
       // message may hold secrets, so the client gets a plain JSON-RPC error.
       outcome = {
         error: { code: INTERNAL_ERROR, message: `Internal error while answering ${method}.` },
@@ -343,10 +376,10 @@ export function createMcpServer<App>(
               // Every version this endpoint answers, as -32022 lists them.
               supportedVersions: VERSIONS,
               capabilities: { tools: {} },
-              // The answer holds no user data, but a new deploy may change it.
+              // The instructions say what this caller may not use, and a new deploy may change them.
               ttlMs: 0,
-              cacheScope: "public",
-              ...instructions,
+              cacheScope: "private",
+              ...(await instructionsFor(request)),
               _meta: { [META.serverInfo]: serverInfo },
             },
           });
@@ -377,7 +410,7 @@ export function createMcpServer<App>(
             protocolVersion: session.version,
             capabilities: { tools: {} },
             serverInfo,
-            ...instructions,
+            ...(await instructionsFor(request)),
           },
         };
       }

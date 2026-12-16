@@ -58,7 +58,15 @@ export interface Registry<App = unknown, Ops extends readonly Operation[] = read
   call(name: string, input: unknown, ctx: CallContext<App>): Promise<Result>;
   /** The operations served to `ctx.caller` that `allow` permits without input. */
   list(ctx: CallContext<App>): Promise<Operation<App>[]>;
+  /** The operations served to `ctx.caller` that `list` leaves out, each with what the caller needs for it. */
+  denied(ctx: CallContext<App>): Promise<Denied<App>[]>;
   get(name: string): Ops[number] | undefined;
+}
+
+export interface Denied<App = unknown> {
+  operation: Operation<App>;
+  /** What `allow` said the caller lacks, or "a session that can write" in read-only mode. */
+  needs: string;
 }
 
 /** Each operation of a registry type, as a union. */
@@ -278,19 +286,31 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     };
   }
 
+  /** Each operation served to `ctx.caller`, with whether it may be called without input. */
+  async function verdicts(ctx: CallContext<App>): Promise<[Operation<App>, Verdict][]> {
+    const served = [...byName.values()].filter((op) => exclusionOf(op, ctx.caller) === undefined);
+    // Side by side: an async `allow` may look permissions up once per operation.
+    return Promise.all(
+      served.map(async (op): Promise<[Operation<App>, Verdict]> => {
+        if (ctx.readOnly && op.kind !== "read" && !op.readOnlyWhen) {
+          return [op, { needs: "a session that can write" }];
+        }
+        return [op, await allowed(ctx, op)];
+      }),
+    );
+  }
+
   return {
     operations,
     options,
     call: (name, input, ctx) => call(name, input, ctx),
     async list(ctx) {
-      const served = [...byName.values()].filter(
-        (op) =>
-          exclusionOf(op, ctx.caller) === undefined &&
-          !(ctx.readOnly && op.kind !== "read" && !op.readOnlyWhen),
+      return (await verdicts(ctx)).flatMap(([op, verdict]) => (verdict === true ? [op] : []));
+    },
+    async denied(ctx) {
+      return (await verdicts(ctx)).flatMap(([operation, verdict]) =>
+        verdict === true ? [] : [{ operation, needs: verdict.needs }],
       );
-      // Side by side: an async `allow` may look permissions up once per operation.
-      const verdicts = await Promise.all(served.map((op) => allowed(ctx, op)));
-      return served.filter((_, i) => verdicts[i] === true);
     },
     get: (name) => operations.find((op) => op.name === name),
   };
