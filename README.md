@@ -165,13 +165,39 @@ A person at a terminal reads the message. A pipe, or `--json`, gets the full `Re
 }
 ```
 
-`acme --help` lists the commands, `acme flags set --help` describes one, and `--input <json | @file | ->` passes the whole input.
+`acme --help` lists the commands, `acme flags set --help` describes one, and `--input <json | @file | ->` passes the whole input. `--timeout <ms>` stops the call after that long, in place of every other limit.
+
+A flag takes the word `null` when its type admits null. A union of scalars tries each type, but keeps the word as text when a string is one of them. Lists repeat the flag: `--tag a --tag b`. When the input is a union of objects, each property of any of them is a flag, required when every object requires it.
+
+The host can add its own flags. `context` gets their values, typed:
+
+<!-- example: cli-host.ts -->
+
+```ts
+import { createCli } from "whocalls/cli";
+import { createApp, registry } from "./registry.ts";
+
+const apps = { production: createApp(), staging: createApp() };
+
+export const cli = createCli(registry, {
+  flags: { staging: { type: "boolean", description: "Call the staging app." } },
+  context: ({ staging }) => ({ app: staging ? apps.staging : apps.production }),
+  approvalMessage: ({ operation, flags }) =>
+    `Run ${operation.name} on ${flags.staging ? "staging" : "production"}?`,
+  groups: { flags: "Find feature flags and turn them on or off." },
+});
+```
+
+`acme --staging flags find` and `acme flags find --staging` both call staging. When an input property has the same flag, it wins after the command, and the help says to put the host flag before it. `approvalMessage` writes the question a person answers before a destructive or approved call, `groups` describes each group in the help, and `cwd` is where `--input @file` looks. `cli.matches(argv)` says whether `run` would take these words, so a bigger CLI can hand over only the commands this one serves.
 
 The `cli` entry of an operation shapes its command:
 
 - `command` replaces the name's segments, and `positional` names input properties taken in order from the words after it.
 - `default: true` makes the group run it too: with it on `flags.find`, `acme flags` finds flags, and `acme flags --help` lists the group with `flags find` marked `(default)`. One per group, and only on a command of two or more words.
 - `format(output)` is what a successful call prints instead of the message or the output as JSON. `--json` and a pipe still get the `Result`.
+- `exitCode(output)` is the exit code of a successful call, such as 1 when a check found problems. The `Result` stays `ok: true`.
+
+`positional` fills the required properties first, then the optional ones in order: with `positional: ["project", "key"]` and an optional project, `acme secrets get KEY` sets the key, and the help shows `[project] <key>`.
 
 An operation with `longRunning: true` can take minutes. Its help says so, and a person at a terminal sees a line saying so once the call passes two seconds. The registry's `timeoutMs` stops any other operation that runs longer; an operation's own `timeoutMs` applies to it either way.
 
@@ -738,7 +764,7 @@ export async function consoleRegistry(
 }
 ```
 
-`call.inputHash` is the hash the app's check gets when its schema adds no defaults; send the input complete. A real proof also names the user and an expiry. `headers` runs for every request, including the manifest reads behind `list` and `denied`, so it is also where the signed session goes. A call waits 30 seconds (`timeoutMs`), and a `longRunning` operation as long as it takes. When the app cannot be reached, the call fails with `WHOCALLS_REMOTE_FAILED`. When the answer is not a `Result`, as from an authentication layer in front of the app, it fails with `WHOCALLS_BAD_RESPONSE`. Both have `changed: "unknown"` for a write, since the request may have reached it.
+`call.inputHash` is the hash the app's check gets when its schema adds no defaults; send the input complete. A real proof also names the user and an expiry. `headers` runs for every request, including the manifest reads behind `list` and `denied`, so it is also where the signed session goes. A call waits 30 seconds (`timeoutMs`), and a `longRunning` operation as long as it takes. The CLI's `--timeout` replaces both. When the app cannot be reached, the call fails with `WHOCALLS_REMOTE_FAILED`. When the answer is not a `Result`, as from an authentication layer in front of the app, it fails with `WHOCALLS_BAD_RESPONSE`. Both have `changed: "unknown"` for a write, since the request may have reached it.
 
 What stays in the app's process: `mcp.format`, `cli.format` and `readOnlyWhen`, which are functions. So the remote's text answers are the messages, and the CLI asks a person before a destructive dry run. The app's `allow` sees the caller `http`. A read-only call sends `whocalls-read-only: 1`, which the HTTP handler honours on any request, since it can only narrow what the context allows.
 

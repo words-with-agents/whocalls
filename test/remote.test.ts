@@ -329,6 +329,42 @@ describe("a remote registry", () => {
       },
     });
     expect(await jobs.call("jobs.import", {}, ctx)).toEqual(ok("jobs.import"));
+
+    const cli =
+      (registry: Registry<undefined>) =>
+      async (...argv: string[]) => {
+        let stdout = "";
+        const code = await createCli(registry, {
+          context: () => ({ app: undefined }),
+          io: {
+            env: {},
+            stdin: Object.assign(new PassThrough(), { isTTY: false }).end(),
+            stdout: { write: (chunk) => void (stdout += chunk), isTTY: false },
+            stderr: { write: () => {}, isTTY: false },
+          },
+        }).run(argv);
+        return { code, result: JSON.parse(stdout) };
+      };
+    // --timeout replaces the remote's limit in both directions, and bounds a long-running call too.
+    expect(await cli(jobs)("jobs", "status", "--timeout", "200")).toMatchObject({
+      code: 0,
+      result: { ok: true },
+    });
+    const patient = cli(
+      createRemoteRegistry({ manifest, baseUrl: BASE, callers: ["cli"], fetch: slow }),
+    );
+    expect(await patient("jobs", "status", "--timeout", "10")).toMatchObject({
+      result: {
+        changed: "no",
+        failure: {
+          code: "WHOCALLS_TIMEOUT",
+          why: `jobs.status got no answer from ${BASE} within 10 ms.`,
+        },
+      },
+    });
+    expect(await patient("jobs", "import", "--timeout", "10")).toMatchObject({
+      result: { changed: "unknown", failure: { code: "WHOCALLS_TIMEOUT" } },
+    });
   });
 
   it("fails as unknown when the remote cannot be reached or answers without a Result", async () => {

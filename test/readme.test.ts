@@ -88,6 +88,7 @@ describe("README examples", () => {
         "calls.ts",
         "check.ts",
         "cli.ts",
+        "cli-host.ts",
         "client.ts",
         "declared.ts",
         "handwritten.ts",
@@ -136,6 +137,27 @@ describe("README examples", () => {
     expect(await piped.run(["flags", "find", "--query", "dark"])).toBe(0);
     const block = all.find((candidate) => candidate.target === "cli.find")!;
     expect(JSON.parse(block.body)).toEqual(plain(JSON.parse(stdout())));
+  });
+
+  it("cli-host takes --staging before the command or after it", async () => {
+    const { cli } = await import("./readme/cli-host.ts");
+    expect(cli.matches(["--staging", "flags", "find"])).toBe(true);
+    expect(cli.matches(["deploy"])).toBe(false);
+    const { createApp: app } = await import("./readme/registry.ts");
+    const seen: unknown[] = [];
+    const { io } = fakeIo();
+    const piped = createCli(registry, {
+      flags: { staging: { type: "boolean", description: "Call the staging app." } },
+      context: (flags) => {
+        seen.push(flags.staging);
+        return { app: app() };
+      },
+      io,
+    });
+    expect(cli.surface()).toEqual(piped.surface());
+    expect(await piped.run(["--staging", "flags", "find"])).toBe(0);
+    expect(await piped.run(["flags", "find", "--staging"])).toBe(0);
+    expect(seen).toEqual([true, true]);
   });
 
   it("the sources hold nothing the README does not show", () => {

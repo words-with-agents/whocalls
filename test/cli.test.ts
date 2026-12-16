@@ -1,14 +1,19 @@
 import { PassThrough } from "node:stream";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import * as v from "valibot";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, expectTypeOf, it, vi } from "vite-plus/test";
 import { checkInterfaces } from "../src/check.ts";
-import { createCli } from "../src/cli.ts";
+import { createCli, type CliOptions } from "../src/cli.ts";
 import {
   createRegistry,
   defineOperation,
   OperationDefinitionError,
+  type CliEntry,
   type HostContext,
+  type Operation,
   type Registry,
 } from "../src/index.ts";
 import { createApp, type App } from "./example/app.ts";
@@ -29,6 +34,7 @@ function harness({
   role = "operator",
   context = (app) => ({ app, user: { id: "u1" } }),
   flags = registry,
+  options = {},
 }: {
   tty?: boolean;
   env?: Record<string, string>;
@@ -37,6 +43,7 @@ function harness({
   role?: App["role"];
   context?: (app: App) => HostContext<App>;
   flags?: Registry<App>;
+  options?: Omit<CliOptions<App>, "context">;
 } = {}): Harness {
   const app = createApp(role);
   let stdout = "";
@@ -44,6 +51,7 @@ function harness({
   const input = Object.assign(new PassThrough(), { isTTY: tty });
   input.end(stdin);
   const cli = createCli(flags, {
+    ...options,
     context: () => context(app),
     io: {
       env,
@@ -205,7 +213,7 @@ describe("flags from the input schema", () => {
     [["--count", "many"], "--count many is not a number."],
     [["--rank", "1.5"], "--rank 1.5 is not an integer."],
     [["--mode", "medium"], "--mode medium is not one of: fast, slow."],
-    [["--nested", "{oops"], "--nested needs JSON"],
+    [["--nested", "{oops"], "--nested {oops is not JSON."],
     [["--input", "[1]"], "must be a JSON object"],
   ])("fails with exit code 2 on %j", async (flags, why) => {
     const { code, body } = await run("types", "echo", "x", ...flags);
@@ -227,6 +235,116 @@ describe("flags from the input schema", () => {
         context: () => ({ app: null }),
       }),
     ).toThrow('types.clash: the input property "json" would take the global flag --json.');
+  });
+});
+
+/** A CLI over one read operation that answers its input, in a pipe so stdout is the Result. */
+function echo(
+  input: Operation["input"],
+  entry: CliEntry = {},
+  extra: Omit<CliOptions<null>, "context"> = {},
+) {
+  const operation = defineOperation<null>()({
+    name: "types.echo",
+    kind: "read",
+    description: "Echoes its input.",
+    input,
+    run: (value) => value,
+    cli: entry,
+  });
+  const echoes = createRegistry([operation], { name: "t", version: "1.0.0", callers: ["cli"] });
+  /** On a terminal the CLI prints text; in a pipe stdout is the Result. */
+  const cli = async (tty: boolean, argv: string[]) => {
+    let stdout = "";
+    const code = await createCli(echoes, {
+      ...extra,
+      context: () => ({ app: null }),
+      io: {
+        env: {},
+        stdin: Object.assign(new PassThrough(), { isTTY: tty }).end(),
+        stdout: { write: (chunk) => void (stdout += chunk), isTTY: tty },
+        stderr: { write: () => undefined, isTTY: tty },
+      },
+    }).run(argv);
+    return { code, stdout };
+  };
+  const run = async (...argv: string[]) => {
+    const { code, stdout } = await cli(false, argv);
+    return { code, body: JSON.parse(stdout) as { output?: unknown; failure?: { why: string } } };
+  };
+  const help = async (...argv: string[]) => (await cli(true, [...argv, "--help"])).stdout;
+  return Object.assign(run, { help });
+}
+
+describe("flags from unions and nulls", () => {
+  const run = echo(
+    toStandardJsonSchema(
+      v.object({
+        label: v.optional(v.nullable(v.string())),
+        count: v.optional(v.nullable(v.number())),
+        size: v.optional(v.union([v.number(), v.boolean()])),
+        id: v.optional(v.union([v.string(), v.number()])),
+        tags: v.optional(v.array(v.string())),
+      }),
+    ),
+  );
+
+  it("passes null for the word null where the type admits it", async () => {
+    expect((await run("types", "echo", "--label", "null", "--count", "null")).body.output).toEqual({
+      label: null,
+      count: null,
+    });
+    expect((await run("types", "echo", "--label", "text", "--count", "3")).body.output).toEqual({
+      label: "text",
+      count: 3,
+    });
+    expect((await run("types", "echo", "--tags", "null")).body.output).toEqual({ tags: ["null"] });
+  });
+
+  it("tries each scalar of a union without a string, and keeps the text of one with it", async () => {
+    expect((await run("types", "echo", "--size", "12")).body.output).toEqual({ size: 12 });
+    expect((await run("types", "echo", "--size", "true")).body.output).toEqual({ size: true });
+    const wrong = await run("types", "echo", "--size", "big");
+    expect(wrong.code).toBe(2);
+    expect(wrong.body.failure?.why).toBe("--size big is not a number or true or false.");
+    expect((await run("types", "echo", "--id", "12")).body.output).toEqual({ id: "12" });
+  });
+
+  it("keeps a comma inside one value of a list", async () => {
+    expect((await run("types", "echo", "--tags", "a,b", "--tags", "c")).body.output).toEqual({
+      tags: ["a,b", "c"],
+    });
+  });
+
+  it("says in the help that the word null passes null where text is also allowed", async () => {
+    const stdout = await run.help("types", "echo");
+    expect(stdout).toMatch(/--label <string\|null> +The word null passes null\./);
+    expect(stdout).toMatch(/--count <number\|null> *\n/);
+  });
+
+  it("merges the properties of an input that is one of several objects", async () => {
+    const variants = echo(
+      toStandardJsonSchema(
+        v.union([
+          v.object({ kind: v.literal("name"), value: v.string(), note: v.optional(v.string()) }),
+          v.object({ kind: v.literal("size"), value: v.number() }),
+        ]),
+      ),
+    );
+    expect((await variants("types", "echo", "--kind", "size", "--value", "3")).body.output).toEqual(
+      { kind: "size", value: 3 },
+    );
+    expect(
+      (await variants("types", "echo", "--kind", "name", "--value", '"ada"', "--note", "x")).body
+        .output,
+    ).toEqual({ kind: "name", value: "ada", note: "x" });
+    expect((await variants("types", "echo", "--kind", "age")).body.failure?.why).toBe(
+      "--kind age is not one of: name, size.",
+    );
+    const stdout = await variants.help("types", "echo");
+    expect(stdout).toMatch(/--kind <name\|size> +Required\./);
+    expect(stdout).toMatch(/--value <json> +Required\./);
+    expect(stdout).toMatch(/--note <string> *\n/);
   });
 });
 
@@ -338,35 +456,13 @@ describe("running commands", () => {
     expect(JSON.parse(cli.stdout()).failure).toMatchObject({ code: "WHOCALLS_NOT_ALLOWED" });
   });
 
-  it("refuses writes in read-only mode and still reads", async () => {
-    const cli = harness();
-    expect(
-      await cli.run(
-        "--read-only",
-        "flags",
-        "set",
-        "--environment",
-        "staging",
-        "--flag",
-        "checkout",
-        "--state",
-        "off",
-      ),
-    ).toBe(2);
+  it.each([
+    ["--read-only", "flags", "set"],
+    ["flags", "set", "--read-only"],
+  ])("refuses writes in read-only mode and still reads: %j", async (...command) => {
     const refused = harness();
-    expect(
-      await refused.run(
-        "flags",
-        "set",
-        "--read-only",
-        "--environment",
-        "staging",
-        "--flag",
-        "checkout",
-        "--state",
-        "off",
-      ),
-    ).toBe(1);
+    const set = ["--environment", "staging", "--flag", "checkout", "--state", "off"];
+    expect(await refused.run(...command, ...set)).toBe(1);
     expect(JSON.parse(refused.stdout()).failure.code).toBe("WHOCALLS_READ_ONLY");
     expect(refused.app.store.flags[0]?.state).toBe("on");
     const read = harness();
@@ -654,5 +750,337 @@ describe("createCli", () => {
     expect(() => createCli(flags, { context: () => ({ app: createApp() }) })).toThrow(
       OperationDefinitionError,
     );
+  });
+});
+
+describe("optional positionals", () => {
+  const run = echo(
+    toStandardJsonSchema(v.object({ project: v.optional(v.string()), key: v.string() })),
+    { positional: ["project", "key"] },
+  );
+
+  it.each([
+    [["k1"], { key: "k1" }],
+    [["p", "k"], { project: "p", key: "k" }],
+    [["p", "--key", "k"], { project: "p", key: "k" }],
+    [["--input", '{"key":"k"}', "p"], { project: "p", key: "k" }],
+  ])("fills the required ones first, then the optional ones: %j", async (args, output) => {
+    expect((await run("types", "echo", ...args)).body.output).toEqual(output);
+  });
+
+  it("fails on a word with no positional left, and shows which are optional", async () => {
+    const extra = await run("types", "echo", "p", "--key", "k", "more");
+    expect(extra.code).toBe(2);
+    expect(extra.body.failure?.why).toBe(
+      "types echo takes 1 positional argument (project), and got 2.",
+    );
+    expect(await run.help("types", "echo")).toContain(
+      "Usage: t types echo [project] <key> [flags]",
+    );
+  });
+});
+
+describe("host flags", () => {
+  type Seen = { url?: string; staging?: boolean };
+  const operation = defineOperation<Seen>();
+  const read = (name: string, input: Operation["input"]) =>
+    operation({
+      name,
+      kind: "read",
+      description: "Answers its input and the host flags.",
+      input,
+      run: (value, ctx) => ({ input: value, flags: ctx.app }),
+    });
+  const hosted = createRegistry(
+    [
+      read("pages.list", toStandardJsonSchema(v.object({ team: v.optional(v.string()) }))),
+      read("scans.submit", toStandardJsonSchema(v.object({ url: v.optional(v.string()) }))),
+    ],
+    { name: "t", version: "1.0.0", callers: ["cli"] },
+  );
+  const flags = {
+    url: { type: "string", placeholder: "origin", description: "The app to call." },
+    staging: { type: "boolean", description: "Call the staging app." },
+  } as const;
+
+  async function run(tty: boolean, ...argv: string[]) {
+    let stdout = "";
+    let stderr = "";
+    const cli = createCli(hosted, {
+      flags,
+      context: (values) => {
+        expectTypeOf(values).toEqualTypeOf<{ url?: string; staging?: boolean }>();
+        return { app: values };
+      },
+      io: {
+        env: {},
+        stdin: Object.assign(new PassThrough(), { isTTY: tty }).end(),
+        stdout: { write: (chunk) => void (stdout += chunk), isTTY: tty },
+        stderr: { write: (chunk) => void (stderr += chunk), isTTY: tty },
+      },
+    });
+    return { code: await cli.run(argv), stdout, stderr };
+  }
+  const output = async (...argv: string[]) => JSON.parse((await run(false, ...argv)).stdout).output;
+
+  it.each([
+    [["--url", "https://a.example", "pages", "list", "--team", "x"]],
+    [["pages", "--url=https://a.example", "list", "--team", "x"]],
+    [["pages", "list", "--team", "x", "--url", "https://a.example"]],
+  ])("reads a host flag before, between or after the command words: %j", async (argv) => {
+    expect(await output(...argv)).toEqual({
+      input: { team: "x" },
+      flags: { url: "https://a.example" },
+    });
+  });
+
+  it("gives a flag after the command words to the input property of the same name", async () => {
+    expect(
+      await output("--url", "https://a.example", "scans", "submit", "--url", "https://b.example"),
+    ).toEqual({ input: { url: "https://b.example" }, flags: { url: "https://a.example" } });
+    expect(await output("scans", "submit", "--url", "https://b.example")).toEqual({
+      input: { url: "https://b.example" },
+      flags: {},
+    });
+  });
+
+  it("takes host booleans and global switches before the command words", async () => {
+    expect(await output("--staging", "pages", "list")).toEqual({
+      input: {},
+      flags: { staging: true },
+    });
+    const json = await run(true, "--json", "pages", "list");
+    expect(JSON.parse(json.stdout)).toMatchObject({ ok: true, operation: "pages.list" });
+    expect(await output("--no-input", "--no-staging", "pages", "list")).toEqual({
+      input: {},
+      flags: { staging: false },
+    });
+  });
+
+  it("fails on an unknown flag before the command words instead of guessing", async () => {
+    const unknown = await run(false, "--team", "x", "pages", "list");
+    expect(unknown.code).toBe(2);
+    expect(JSON.parse(unknown.stdout).failure.why).toContain("Unknown option '--team'");
+  });
+
+  it("lists the host flags in the help, and where one goes when an input takes its name", async () => {
+    const root = await run(true, "--help");
+    expect(root.stdout).toMatch(/--url <origin> +The app to call\./);
+    expect(root.stdout).toMatch(/--staging +Call the staging app\./);
+    const submit = await run(true, "scans", "submit", "--help");
+    expect(submit.stdout).toContain(
+      "The app to call. Put it before `scans submit`: after it, --url is the input.",
+    );
+  });
+
+  it.each(["json", "timeout", "input"])(
+    "throws for a host flag named like the global --%s",
+    (name) => {
+      expect(() =>
+        createCli(hosted, {
+          flags: { [name]: { type: "string", description: "Clashes." } },
+          context: () => ({ app: {} }),
+        }),
+      ).toThrow(OperationDefinitionError);
+    },
+  );
+});
+
+describe("--timeout", () => {
+  const operation = defineOperation<null>();
+  /** Answers after `ms`, or throws when the call's signal aborts first. */
+  const wait = (ms: number, signal: AbortSignal) =>
+    new Promise<{ waited: number }>((resolve, reject) => {
+      const timer = setTimeout(() => resolve({ waited: ms }), ms);
+      signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      });
+    });
+  const slow = createRegistry(
+    [
+      operation({
+        name: "jobs.status",
+        kind: "read",
+        description: "Waits, then answers.",
+        input: toStandardJsonSchema(v.object({ ms: v.number() })),
+        run: ({ ms }, ctx) => wait(ms, ctx.signal),
+      }),
+      operation({
+        name: "jobs.run",
+        kind: "write",
+        description: "Waits, then answers.",
+        input: toStandardJsonSchema(v.object({ ms: v.number() })),
+        run: ({ ms }, ctx) => wait(ms, ctx.signal),
+        report: () => "Ran.",
+      }),
+    ],
+    { name: "t", version: "1.0.0", callers: ["cli"], timeoutMs: 20 },
+  );
+
+  async function run(...argv: string[]) {
+    let stdout = "";
+    const code = await createCli(slow, {
+      context: () => ({ app: null }),
+      io: {
+        env: {},
+        stdin: Object.assign(new PassThrough(), { isTTY: false }).end(),
+        stdout: { write: (chunk) => void (stdout += chunk) },
+        stderr: { write: () => undefined },
+      },
+    }).run(argv);
+    return { code, body: JSON.parse(stdout) };
+  }
+
+  it("stops the call earlier than the registry's limit, with an honest changed", async () => {
+    expect(await run("jobs", "status", "--ms", "15", "--timeout", "5")).toMatchObject({
+      code: 1,
+      body: { ok: false, changed: "no", failure: { code: "WHOCALLS_TIMEOUT" } },
+    });
+    expect(await run("jobs", "run", "--ms", "15", "--timeout", "5")).toMatchObject({
+      code: 1,
+      body: { ok: false, changed: "unknown", failure: { code: "WHOCALLS_TIMEOUT" } },
+    });
+  });
+
+  it("waits longer than the registry's limit", async () => {
+    expect((await run("jobs", "status", "--ms", "40")).body.failure.code).toBe("WHOCALLS_TIMEOUT");
+    expect(await run("jobs", "status", "--ms", "40", "--timeout", "500")).toMatchObject({
+      code: 0,
+      body: { ok: true, output: { waited: 40 } },
+    });
+  });
+
+  it.each(["0", "1.5", "soon", "2147483648"])(
+    "fails with exit code 2 on --timeout %s",
+    async (raw) => {
+      const { code, body } = await run("jobs", "status", "--ms", "1", "--timeout", raw);
+      expect(code).toBe(2);
+      expect(body.failure.why).toContain(`--timeout ${raw} is not a whole number of milliseconds`);
+    },
+  );
+});
+
+describe("the approval prompt", () => {
+  it("asks the host's question, which can name where the call runs", async () => {
+    const cli = harness({
+      tty: true,
+      stdin: "y\n",
+      options: {
+        approvalMessage: ({ operation, input, app }) =>
+          `${operation.name} turns ${String(input.flag)} ${String(input.state)} for ${app.role}. Continue?`,
+      },
+    });
+    const set = ["--environment", "production", "--flag", "checkout", "--state", "off"];
+    expect(await cli.run("flags", "set", ...set)).toBe(0);
+    expect(cli.stderr()).toContain("flags.set turns checkout off for operator. Continue? (y/N)");
+    expect(cli.stderr()).not.toContain("Run flags set?");
+  });
+});
+
+describe("cli.exitCode", () => {
+  const run = echo(toStandardJsonSchema(v.object({ linked: v.boolean() })), {
+    exitCode: (output) =>
+      typeof output === "object" && output !== null && "linked" in output && output.linked ? 0 : 1,
+  });
+
+  it("exits with the code a successful answer asks for, and the Result stays ok", async () => {
+    expect(await run("types", "echo", "--linked")).toMatchObject({
+      code: 0,
+      body: { ok: true, output: { linked: true } },
+    });
+    expect(await run("types", "echo", "--no-linked")).toMatchObject({
+      code: 1,
+      body: { ok: true, output: { linked: false } },
+    });
+  });
+});
+
+describe("--input @file", () => {
+  it("reads a relative path from the host's cwd", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "whocalls-"));
+    await writeFile(join(dir, "input.json"), JSON.stringify({ text: "from a file" }));
+    const run = echo(toStandardJsonSchema(v.object({ text: v.string() })), {}, { cwd: dir });
+    expect((await run("types", "echo", "--input", "@input.json")).body.output).toEqual({
+      text: "from a file",
+    });
+  });
+});
+
+describe("a CLI inside a bigger one", () => {
+  const operation = defineOperation<null>();
+  const answer = (name: string, command?: string[]) =>
+    operation({
+      name,
+      kind: "read",
+      description: `Answers ${name}.`,
+      input: toStandardJsonSchema(v.object({})),
+      run: () => ({ name }),
+      ...(command ? { cli: { command } } : {}),
+    });
+  const account = createRegistry(
+    [
+      answer("account.whoami", ["whoami"]),
+      answer("apps.show", ["apps"]),
+      answer("apps.list"),
+      answer("teams.list"),
+    ],
+    { name: "t", version: "1.0.0", callers: ["cli"] },
+  );
+  const cli = (tty = false) => {
+    let stdout = "";
+    const created = createCli(account, {
+      flags: { url: { type: "string", description: "The app." } },
+      groups: { apps: "Manage the apps.", teams: "Manage the teams." },
+      context: () => ({ app: null }),
+      io: {
+        env: {},
+        stdin: Object.assign(new PassThrough(), { isTTY: tty }).end(),
+        stdout: { write: (chunk) => void (stdout += chunk), isTTY: tty },
+        stderr: { write: () => undefined, isTTY: tty },
+      },
+    });
+    return Object.assign(created, { stdout: () => stdout });
+  };
+
+  it.each([
+    [["whoami"], true],
+    [["apps"], true],
+    [["apps", "list", "--json"], true],
+    [["teams"], true],
+    [["--url", "https://a.example", "teams", "list"], true],
+    [["deploy"], false],
+    [["--help"], false],
+    [[], false],
+  ])("matches %j: %s", (argv, matches) => {
+    expect(cli().matches(argv)).toBe(matches);
+  });
+
+  it.each([
+    [["whoami"], "account.whoami"],
+    [["apps"], "apps.show"],
+    [["apps", "list"], "apps.list"],
+  ])("runs a one-word command and a command named like its group: %j", async (argv, name) => {
+    const run = cli();
+    expect(await run.run(argv)).toBe(0);
+    expect(JSON.parse(run.stdout()).output).toEqual({ name });
+  });
+
+  it("calls a mistyped word after a command that is also a group an unknown command", async () => {
+    const run = cli();
+    expect(await run.run(["apps", "lst"])).toBe(2);
+    expect(JSON.parse(run.stdout()).failure.why).toBe("apps lst is not a command.");
+  });
+
+  it("describes each group in the help", async () => {
+    const root = cli(true);
+    expect(await root.run(["--help"])).toBe(0);
+    expect(root.stdout()).toMatch(/^Commands:\n {2}whoami +Answers account\.whoami\./m);
+    expect(root.stdout()).toMatch(
+      /^apps: Manage the apps\.\n {2}apps +Answers apps\.show\.\n {2}apps list/m,
+    );
+    const group = cli(true);
+    expect(await group.run(["teams"])).toBe(0);
+    expect(group.stdout()).toContain("Manage the teams.");
   });
 });

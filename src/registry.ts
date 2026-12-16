@@ -263,7 +263,8 @@ export function createRegistry<const Ops extends readonly Operation[]>(
 
     const timeout = new AbortController();
     const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout.signal]) : timeout.signal;
-    const nested = { ...ctx, signal };
+    // A nested call keeps its own limits: this call's timer already bounds it.
+    const nested = { ...ctx, signal, timeoutMs: undefined };
     const runCtx: RunContext<App> = {
       ...nested,
       call: async (target: string | Operation<App>, nestedInput: unknown) => {
@@ -278,7 +279,7 @@ export function createRegistry<const Ops extends readonly Operation[]>(
       },
     };
 
-    const limit = op.timeoutMs ?? (op.longRunning ? undefined : options.timeoutMs);
+    const limit = ctx.timeoutMs ?? op.timeoutMs ?? (op.longRunning ? undefined : options.timeoutMs);
     let raw: unknown;
     try {
       raw = await withTimeout((async () => op.run(value, runCtx))(), limit, timeout);

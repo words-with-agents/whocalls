@@ -89,6 +89,8 @@ interface OperationDefinition<App, Input, Output, Accepts = Input> {
     default?: true;
     /** What a successful call prints, in place of the message or the output as JSON. */
     format?(output: Output): string;
+    /** The exit code of a successful call, such as 1 for a check that found problems. The `Result` stays `ok: true`. */
+    exitCode?(output: Output): number;
   };
   /** Reason per caller that does not get this operation. */
   exclude?: Partial<Record<Caller, string>>;
@@ -174,6 +176,8 @@ interface CallContext<App> {
   signal?: AbortSignal;
   /** Set only by an adapter that asked a person directly, such as the CLI prompt in a terminal. */
   confirmedByPerson?: boolean;
+  /** Stops this call after this many milliseconds, in place of every other limit. Only the CLI's `--timeout` sets it. */
+  timeoutMs?: number;
 }
 
 interface RunContext<App> extends CallContext<App> {
@@ -202,7 +206,7 @@ The pipeline, in order. The first failing step returns its failure.
 4. Read-only: `WHOCALLS_READ_ONLY`.
 5. `allow` of the registry, then of the operation: `WHOCALLS_NOT_ALLOWED`, with `needs`.
 6. Approval, when `approval` is `"person"` or its predicate returns true, unless `ctx.confirmedByPerson`: `approval.check({ operation, inputHash, input, ctx })`. False gives `WHOCALLS_APPROVAL_REQUIRED` with `approvalUrl` when `approval.url` exists. A `Failure` is returned as it is, with `changed: "no"`: the host's gate on the parsed input, such as a 409 with its own code. Its `status` follows the rule of an `OperationError`'s. It is final for the call, so no adapter asks a person or offers a URL for it. This is the only host gate after `allow`; it decides from `ctx`, and an input field never counts as approval. `inputHash` is the SHA-256, in hex, of the operation name, a line break, and the validated input as `JSON.stringify` with every object's keys sorted.
-7. Run, with `ctx.signal` joined with the timeout: the operation's `timeoutMs`, else the registry's, which a `longRunning` operation skips. A timeout gives `WHOCALLS_TIMEOUT` with the elapsed time and the limit. A thrown `OperationError` gives its own code, why and fix, which its author wrote for the caller. Any other throw gives `WHOCALLS_FAILED` with a `why` that names the operation and says it failed unexpectedly, without the error's text, which may hold a token or a query: the error goes to `onCall` as `error`.
+7. Run, with `ctx.signal` joined with the timeout: `ctx.timeoutMs`, else the operation's `timeoutMs`, else the registry's, which a `longRunning` operation skips. A timeout gives `WHOCALLS_TIMEOUT` with the elapsed time and the limit. A thrown `OperationError` gives its own code, why and fix, which its author wrote for the caller. Any other throw gives `WHOCALLS_FAILED` with a `why` that names the operation and says it failed unexpectedly, without the error's text, which may hold a token or a query: the error goes to `onCall` as `error`.
 8. Report: `report(output, input)` becomes `message`. A throwing `report` gives `WHOCALLS_FAILED`, also without the error's text, with the `changed` of a throwing handler, since the handler already ran.
 
 `registry.call` is typed by name: with a literal operation name of the registry, `input` is that operation's `OperationInput` and the result is `ResultOf<OperationOutput, Kind>`, so a wrong input is a type error. A name known only as a `string` keeps `input: unknown` and `Result`. The types do not replace validation: the pipeline still validates every input, since adapters and models send what the types never saw.
@@ -218,11 +222,11 @@ The pipeline, in order. The first failing step returns its failure.
 The CLI, MCP and HTTP adapters share `src/adapter.ts`:
 
 ```ts
-/** What the host knows about the caller. The adapter sets `caller`; only the CLI prompt sets `confirmedByPerson`. */
-type HostContext<App> = Omit<CallContext<App>, "caller" | "confirmedByPerson">;
+/** What the host knows about the caller. The adapter sets `caller`; only the CLI prompt sets `confirmedByPerson`, and only `--timeout` sets `timeoutMs`. */
+type HostContext<App> = Omit<CallContext<App>, "caller" | "confirmedByPerson" | "timeoutMs">;
 ```
 
-- Each adapter builds the call context from the host's with one function, which sets `caller` and deletes `confirmedByPerson` at run time too, so a cast or plain JavaScript cannot approve a call through the context.
+- Each adapter builds the call context from the host's with one function, which sets `caller` and deletes `confirmedByPerson` and `timeoutMs` at run time too, so a cast or plain JavaScript cannot approve a call or lift its limit through the context. A nested `ctx.call` runs without `timeoutMs`: the outer call's timer bounds it.
 - A `context`, `allow`, `approval.check`, `unknown` or HTTP `caller` that throws fails the call with one `Result`: `WHOCALLS_HOST_FAILED`, `changed: "no"`, and a `why` without the error's message, which may hold a token or a query. HTTP answers it with 500, the CLI with exit code 1, MCP `tools/call` with an `isError` tool result. The CLI answers any other throw of host code, such as `cli.format`, with the same code and no text either.
 - Each adapter has a static, synchronous `surface(): SurfaceEntry[]` for `checkInterfaces`: what it serves, ignoring `allow` and read-only mode, which depend on who asks.
 
@@ -341,7 +345,7 @@ createRemoteRegistry<App = undefined>({
 ```
 
 - `operations` are the manifest's `operations` and `denied`, as definitions the adapters serve: the fields the manifest carries, an input whose JSON Schema is the manifest's and whose `validate` passes the value on, `approval: "person"` for `approval: true`, and a `run` that throws, since nothing runs here. `options` is the manifest's name and version and the given `callers`. No definition rule runs here; the app's registry checked them.
-- `call` answers an unknown name with `WHOCALLS_UNKNOWN_OPERATION` and an operation excluded for `ctx.caller`, `via` included, with `WHOCALLS_EXCLUDED`, without a request, since the app sees the caller `http`. Otherwise it posts the input as it is to `<base>/<name>` with `headers({ ctx, call })`, `whocalls-read-only: 1` when `ctx.readOnly`, and `ctx.signal` joined with `timeoutMs`, which a `longRunning` operation skips. A body that is a `Result` is returned as it is, whatever the status, so a 202 is a success. An entry with `outputSchema` becomes an operation with that `output`. A fetch that throws gives `WHOCALLS_REMOTE_FAILED`, without the error's text, or `WHOCALLS_TIMEOUT` past the limit; a body that is not a `Result` gives `WHOCALLS_BAD_RESPONSE`, as in the client. These are `changed: "unknown"` for a write, since the request may have reached the handler.
+- `call` answers an unknown name with `WHOCALLS_UNKNOWN_OPERATION` and an operation excluded for `ctx.caller`, `via` included, with `WHOCALLS_EXCLUDED`, without a request, since the app sees the caller `http`. Otherwise it posts the input as it is to `<base>/<name>` with `headers({ ctx, call })`, `whocalls-read-only: 1` when `ctx.readOnly`, and `ctx.signal` joined with `ctx.timeoutMs`, else `timeoutMs`, which a `longRunning` operation skips. A body that is a `Result` is returned as it is, whatever the status, so a 202 is a success. An entry with `outputSchema` becomes an operation with that `output`. A fetch that throws gives `WHOCALLS_REMOTE_FAILED`, without the error's text, or `WHOCALLS_TIMEOUT` past the limit; a body that is not a `Result` gives `WHOCALLS_BAD_RESPONSE`, as in the client. These are `changed: "unknown"` for a write, since the request may have reached the handler.
 - `call.inputHash` is `inputHash` over the input as sent, so a proof signed over it matches the app's `ApprovalRequest` when validation keeps the input as it is. `confirmedByPerson` is never sent: the `headers` function turns it into a proof the app's `approval.check` verifies.
 - `list` and `denied` read `GET <base>` with `headers({ ctx })` for each call and keep the entries this process has an operation for and serves to `ctx.caller`. A manifest read that is not 2xx throws, which the adapters treat as a throwing host.
 - The functions of a definition stay in the app: `mcp.format`, `cli.format`, `readOnlyWhen`, `allow`, `approval`, `report` and `run`.
@@ -349,23 +353,34 @@ createRemoteRegistry<App = undefined>({
 ## CLI
 
 ```ts
+type HostFlag = { type: "string"; description: string; placeholder?: string } | { type: "boolean"; description: string };
+type HostFlagValues<Flags> = { [Name in keyof Flags]?: boolean | string }; // boolean for a boolean flag, string for a string one
+
 createCli(registry, {
-  context(): HostContext<App> | Promise<HostContext<App>>,
+  flags?: Flags extends Record<string, HostFlag>, // the host's own flags, such as `--url`
+  context(flags: HostFlagValues<Flags>): HostContext<App> | Promise<HostContext<App>>,
+  approvalMessage?(prompt: { operation: Operation<App>; input: Record<string, unknown>; flags: HostFlagValues<Flags>; app: App }): string,
+  groups?: Record<string, string>, // the help's description of a group: `{ flags: "Find and set flags." }`
+  cwd?: string, // where `--input @file` resolves; the process's by default
   mcp?: { stdio(): Promise<void> }, // the MCP server `mytool mcp` serves; `createMcpServer`'s result fits
   io?: Partial<Io>, // readerly's: env, stdout, stderr, stdin, now. Tests pass fakes, with `isTTY` on the streams.
 }): {
   run(argv: string[]): Promise<number>; // exit code
+  matches(argv: string[]): boolean; // whether `run` would take these words as one of its commands or groups
   surface(): SurfaceEntry[]; // one command per operation the CLI serves
 }
 ```
 
 - The command is the name's segments (`flags.set` → `mytool flags set`, `app-env.set` → `mytool app-env set`), or `cli.command`. Command words lead the line, then the flags.
-- Flags come from the input's JSON Schema: one `--kebab-case` flag per top-level property; booleans take no value and have `--no-`; an `enum` flag takes one of its values; arrays repeat; objects and anything else take JSON. `cli.positional` names properties filled by position; one that names no input property throws in `createCli`. `--input <json | @file | ->` passes the whole input, and flags override it. A property whose flag would be a global flag, or one of readerly's (`--format`, `--max-chars`, `--full`, `--verbose`, `--quiet`, `--color`, `--non-interactive`), throws in `createCli`.
-- Global flags: `--help`, `--version`, `--json`, `--yes`, `--read-only`, `--input`. Argument parsing uses `node:util` `parseArgs`.
+- Flags come from the input's JSON Schema: one `--kebab-case` flag per top-level property; booleans take no value and have `--no-`; an `enum` or `const` flag takes one of its values; arrays repeat, and a comma is part of the value; objects and anything else take JSON. A type that admits `null` takes the word `null` for null, and its help says so when a string is admitted too. A union of scalars tries its types in order, but keeps the word as text when one of them is a string. A root `anyOf` or `oneOf` of objects gives one flag per property of any of them, required when every object requires it, and JSON when the objects disagree on its type. `cli.positional` names properties filled by position; one that names no input property throws in `createCli`. The words fill the required positionals first, then the optional ones in order, skipping any the flags or `--input` already gave, so `[project] <key>` takes one word as the key; more words than open positionals is a usage error. `--input <json | @file | ->` passes the whole input, `@file` resolved against `cwd`, and flags override it. A property whose flag would be a global flag, or one of readerly's (`--format`, `--max-chars`, `--full`, `--verbose`, `--quiet`, `--color`, `--non-interactive`), throws in `createCli`.
+- Global flags: `--help`, `--version`, `--json`, `--yes`, `--read-only`, `--input`, `--timeout <ms>`. Argument parsing uses `node:util` `parseArgs`. The booleans may come before the command words too.
+- `--timeout <ms>` takes a whole number from 1 to 2147483647 and becomes the call's `timeoutMs`: it replaces the operation's and the registry's limit, longer or shorter, and bounds a `longRunning` operation too. Past it the call fails with `WHOCALLS_TIMEOUT`.
+- Host flags are string or boolean, appear under the help's flags, and go typed to `context` and `approvalMessage`. They are accepted before the command words and after them. An input property with the same flag wins after the command words, and the host flag's help says to put it before them. A host flag named as a global flag, or one of readerly's, throws `OperationDefinitionError` in `createCli`. Any other flag before the command words is an unknown flag.
+- `matches(argv)` reads the leading words and flags as `run` does, so a bigger CLI can hand it only its own commands. A one-word command (`cli.command: ["whoami"]`) works, and so does a command whose words are also a group's.
 - `--version` prints the registry's `version`.
-- `mytool --help` lists the commands grouped by their first segment, with summaries. It lists what `registry.list` returns for the CLI's context, with `--read-only` applied, as `tools/list` and the manifest do. `mytool flags` lists one group, unless an operation in it sets `cli.default`: then `mytool flags` runs that operation, `mytool flags --help` lists the group with it marked `(default)`, and a word after the group that is not one of the default's positionals is an unknown command. The default's `--help` shows both usages, and `surface()` has an entry for the group too. `mytool flags set --help` prints the description, the kind and each flag with its schema description, type, whether it is required and its default. An unknown command or flag fails with exit code 2 and the nearest name.
-- Output goes through readerly's `createOut`: a person at a terminal reads `cli.format(output)`, else the message, else the output as JSON, and, for a write, `changed:`; an agent reads readerly's compact record. `--json`, and a pipe, print the full `Result`, and for a failure before any call `{ ok: false, failure }`. A failure prints `why` on the first line, then `fix`, and sets a non-zero exit code: 2 for usage and invalid input, 1 otherwise.
-- The CLI asks a person for a destructive operation whose input is valid and that is not a dry run (`readOnlyWhen` true); invalid input shows its issues with exit code 2 and asks nothing. It also asks for an operation the registry answers with `WHOCALLS_APPROVAL_REQUIRED` and `changed: "no"`: it calls, and on that failure asks and calls again with `confirmedByPerson`. A failure with `changed: "unknown"` came from a nested `ctx.call` after the outer handler did its work, so the CLI shows it and does not call again. It asks through `out.confirm` when a person is at a terminal, and the answer, or `--yes`, sets `confirmedByPerson`. Without a terminal, `--yes` sets it unless readerly detects an agent, so a script a person wrote can approve and an agent cannot. Otherwise nothing runs and the failure is `WHOCALLS_APPROVAL_REQUIRED` with a `fix` that says how to run it. Read-only mode never asks.
+- `mytool --help` lists the commands grouped by their first segment, with summaries and the group's text from `groups`, and the one-word commands under `Commands:`. It lists what `registry.list` returns for the CLI's context, with `--read-only` applied, as `tools/list` and the manifest do. `mytool flags` lists one group, unless an operation in it sets `cli.default`: then `mytool flags` runs that operation, `mytool flags --help` lists the group with it marked `(default)`, and a word after the group that is not one of the default's positionals is an unknown command. The default's `--help` shows both usages, and `surface()` has an entry for the group too. `mytool flags set --help` prints the description, the kind and each flag with its schema description, type, whether it is required and its default. An unknown command or flag fails with exit code 2 and the nearest name.
+- Output goes through readerly's `createOut`: a person at a terminal reads `cli.format(output)`, else the message, else the output as JSON, and, for a write, `changed:`; an agent reads readerly's compact record. `--json`, and a pipe, print the full `Result`, and for a failure before any call `{ ok: false, failure }`. A failure prints `why` on the first line, then `fix`, and sets a non-zero exit code: 2 for usage and invalid input, 1 otherwise. A success exits with `cli.exitCode(output)`, else 0.
+- The CLI asks a person for a destructive operation whose input is valid and that is not a dry run (`readOnlyWhen` true); invalid input shows its issues with exit code 2 and asks nothing. It also asks for an operation the registry answers with `WHOCALLS_APPROVAL_REQUIRED` and `changed: "no"`: it calls, and on that failure asks and calls again with `confirmedByPerson`. A failure with `changed: "unknown"` came from a nested `ctx.call` after the outer handler did its work, so the CLI shows it and does not call again. It asks through `out.confirm` when a person is at a terminal, with `approvalMessage`'s text or `Run <command>?`, and the answer, or `--yes`, sets `confirmedByPerson`. Without a terminal, `--yes` sets it unless readerly detects an agent, so a script a person wrote can approve and an agent cannot. Otherwise nothing runs and the failure is `WHOCALLS_APPROVAL_REQUIRED` with a `fix` that says how to run it. Read-only mode never asks.
 - A `longRunning` operation's help says "It can take minutes.", and in text output a progress line on stderr says so once the call passes two seconds.
 - `mytool mcp` serves the registry over stdio when the registry serves `"mcp"` and `createCli` got `mcp`. It is not in `surface()`: it reaches no operation.
 
