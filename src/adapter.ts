@@ -1,5 +1,6 @@
 // What the CLI, MCP and HTTP adapters share: the host's context, the failures an adapter makes
-// itself, and the rule for requests from a browser.
+// itself, and the rule for requests from a browser. The client and the remote registry share the
+// reading of an HTTP answer.
 import type { CallContext, Caller, Failure, Operation, Result } from "./operation.ts";
 
 /** What the host knows about the caller. The adapter sets `caller`, and only the CLI prompt sets `confirmedByPerson`. */
@@ -18,6 +19,33 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 /** A failure the adapter answers with itself, before any handler runs. */
 export function refusal(operation: string, failure: Failure): Result {
   return { ok: false, operation, changed: "no", failure, durationMs: 0 };
+}
+
+/**
+ * The `Result` in a handler's answer, whatever its status. Anything else is not from the handler
+ * but from a proxy or an authentication layer in front of it, and becomes `WHOCALLS_BAD_RESPONSE`.
+ */
+export async function resultOf(
+  response: Response,
+  call: { operation: string; base: string; failed(failure: Failure): Result },
+): Promise<Result> {
+  const body = parseJson(await response.text());
+  if (isRecord(body) && typeof body.ok === "boolean") return body as Result;
+  return call.failed({
+    code: "WHOCALLS_BAD_RESPONSE",
+    why: `${call.base} answered ${call.operation} with HTTP ${response.status} and no whocalls Result.`,
+    fix: "Check the URL and the credentials the request sends.",
+    status: response.status >= 400 ? response.status : 502,
+  });
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    // Not JSON, such as a proxy's HTML page: the caller reports the status, not the parser's error.
+    return undefined;
+  }
 }
 
 /** The input's JSON Schema, as every interface publishes it. */

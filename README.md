@@ -298,7 +298,7 @@ export async function listFlags(): Promise<string[]> {
 }
 ```
 
-Names and inputs are checked by TypeScript. A name segment may have hyphens, as in `app-env.set`: the CLI command is `acme app-env set`, the route `/operations/app-env.set`, and the client reaches it as `client["app-env"].set(input)`. There is no camelCase alias, so a name has one spelling everywhere. The client returns the server's `Result` for every status. It throws only when `fetch` does or the body is not JSON. `caller: "ui"` makes the registry treat the call as the UI's, so `exclude.ui` applies.
+Names and inputs are checked by TypeScript. A name segment may have hyphens, as in `app-env.set`: the CLI command is `acme app-env set`, the route `/operations/app-env.set`, and the client reaches it as `client["app-env"].set(input)`. There is no camelCase alias, so a name has one spelling everywhere. The client returns the server's `Result` for every status. An answer that is not a `Result`, such as a proxy's HTML page, is a failure too: `WHOCALLS_BAD_RESPONSE`, with the HTTP status in `why` and `changed: "unknown"`. Every call takes a signal as its last argument, `client.flags.find(input, { signal })`. The client throws only when `fetch` does, as it does for an aborted signal. `caller: "ui"` makes the registry treat the call as the UI's, so `exclude.ui` applies.
 
 ## MCP tools are declared, not derived
 
@@ -738,7 +738,7 @@ export async function consoleRegistry(
 }
 ```
 
-`call.inputHash` is the hash the app's check gets when its schema adds no defaults; send the input complete. A real proof also names the user and an expiry. `headers` runs for every request, including the manifest reads behind `list` and `denied`, so it is also where the signed session goes. A call waits 30 seconds (`timeoutMs`), and a `longRunning` operation as long as it takes. When the app cannot be reached, or answers without a `Result`, as an authentication layer in front of it may, the call fails with `WHOCALLS_REMOTE_FAILED`, and with `changed: "unknown"` for a write, since the request may have reached it.
+`call.inputHash` is the hash the app's check gets when its schema adds no defaults; send the input complete. A real proof also names the user and an expiry. `headers` runs for every request, including the manifest reads behind `list` and `denied`, so it is also where the signed session goes. A call waits 30 seconds (`timeoutMs`), and a `longRunning` operation as long as it takes. When the app cannot be reached, the call fails with `WHOCALLS_REMOTE_FAILED`. When the answer is not a `Result`, as from an authentication layer in front of the app, it fails with `WHOCALLS_BAD_RESPONSE`. Both have `changed: "unknown"` for a write, since the request may have reached it.
 
 What stays in the app's process: `mcp.format`, `cli.format` and `readOnlyWhen`, which are functions. So the remote's text answers are the messages, and the CLI asks a person before a destructive dry run. The app's `allow` sees the caller `http`. A read-only call sends `whocalls-read-only: 1`, which the HTTP handler honours on any request, since it can only narrow what the context allows.
 

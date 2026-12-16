@@ -355,7 +355,11 @@ describe("a remote registry", () => {
     expect(await locked.call("jobs.status", {}, ctx)).toMatchObject({
       ok: false,
       changed: "no",
-      failure: { code: "WHOCALLS_REMOTE_FAILED", status: 401 },
+      failure: {
+        code: "WHOCALLS_BAD_RESPONSE",
+        why: `${BASE} answered jobs.status with HTTP 401 and no whocalls Result.`,
+        status: 401,
+      },
     });
     await expect(locked.list(ctx)).rejects.toThrow(`GET ${BASE} answered 401.`);
   });

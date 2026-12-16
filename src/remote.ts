@@ -1,6 +1,6 @@
 // A registry whose operations run in another process, behind `createHttpHandler`. The adapters
 // get the same contract; validation, `allow`, approval and the handlers stay on the remote side.
-import { READ_ONLY_HEADER, isRecord, refusal } from "./adapter.ts";
+import { READ_ONLY_HEADER, refusal, resultOf } from "./adapter.ts";
 import type { HttpManifest, HttpManifestOperation } from "./interfaces.ts";
 import type { CallContext, Caller, Failure, Operation, Result } from "./operation.ts";
 import { closest, exclusionOf, hashInput, type Denied, type Registry } from "./registry.ts";
@@ -117,14 +117,14 @@ export function createRemoteRegistry<App = undefined>(
       call: { operation: name, input, inputHash: await hashInput(name, input) },
     });
     headers.set("content-type", "application/json");
-    let response: Response;
     try {
-      response = await fetcher(`${base}/${name}`, {
+      const response = await fetcher(`${base}/${name}`, {
         method: "POST",
         headers,
         body: JSON.stringify(input),
         signal: signals.length > 0 ? AbortSignal.any(signals) : undefined,
       });
+      return await resultOf(response, { operation: name, base, failed });
     } catch {
       if (timeout?.aborted) {
         return failed({
@@ -143,15 +143,6 @@ export function createRemoteRegistry<App = undefined>(
         fix: "Check that the remote is up and its URL is right, then call again.",
       });
     }
-    // The handler answers every status with a Result; a proxy or an authentication layer in front of it does not.
-    const body: unknown = await response.json().catch(() => undefined);
-    if (isRecord(body) && typeof body.ok === "boolean") return body as Result;
-    return failed({
-      code: "WHOCALLS_REMOTE_FAILED",
-      why: `${base} answered ${name} with ${response.status} and no whocalls Result.`,
-      fix: "Check the remote's URL and the credentials this host sends.",
-      status: response.status >= 400 ? response.status : 502,
-    });
   }
 
   return {

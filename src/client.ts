@@ -1,4 +1,4 @@
-import { CALLER_HEADER } from "./adapter.ts";
+import { CALLER_HEADER, resultOf } from "./adapter.ts";
 import type { Result, ResultOf } from "./operation.ts";
 import type {
   OperationInput,
@@ -17,6 +17,11 @@ export interface ClientOptions {
   headers?: ClientHeaders | (() => ClientHeaders | Promise<ClientHeaders>);
 }
 
+export interface CallOptions {
+  /** Aborts the request. The call then rejects with the signal's reason, as `fetch` does. */
+  signal?: AbortSignal;
+}
+
 type ClientHeaders = Headers | Record<string, string>;
 
 type CallResult<R, Name extends OperationName<R>> = ResultOf<
@@ -26,6 +31,7 @@ type CallResult<R, Name extends OperationName<R>> = ResultOf<
 
 type Call<R, Name extends OperationName<R>> = (
   input: OperationInput<R, Name>,
+  options?: CallOptions,
 ) => Promise<CallResult<R, Name>>;
 
 // `flags.set` becomes `{ flags: { set: Call } }`; the union of names becomes an intersection of trees.
@@ -40,7 +46,7 @@ type Intersect<U> = (U extends unknown ? (union: U) => void : never) extends (al
   ? I
   : never;
 
-/** `client.flags.set(input)` for each operation of the registry type, and `client.call(name, input)`. */
+/** `client.flags.set(input, options?)` for each operation of the registry type, and `client.call(name, input, options?)`. */
 export type Client<R> = Intersect<
   OperationName<R> extends infer Name extends OperationName<R>
     ? Name extends string
@@ -51,6 +57,7 @@ export type Client<R> = Intersect<
   call<Name extends OperationName<R>>(
     name: Name,
     input: OperationInput<R, Name>,
+    options?: CallOptions,
   ): Promise<CallResult<R, Name>>;
 };
 
@@ -58,7 +65,8 @@ export type Client<R> = Intersect<
 export function createClient<R>(options: ClientOptions): Client<R> {
   const base = options.baseUrl.replace(/\/$/, "");
 
-  async function call(name: string, input: unknown): Promise<Result> {
+  async function call(name: string, input: unknown, { signal }: CallOptions = {}): Promise<Result> {
+    const started = performance.now();
     const headers = new Headers(
       typeof options.headers === "function" ? await options.headers() : options.headers,
     );
@@ -68,9 +76,20 @@ export function createClient<R>(options: ClientOptions): Client<R> {
       method: "POST",
       headers,
       body: JSON.stringify(input),
+      signal,
     });
-    // The handler answers every status with a Result.
-    return (await response.json()) as Result;
+    return resultOf(response, {
+      operation: name,
+      base,
+      failed: (failure) => ({
+        ok: false,
+        operation: name,
+        // The client has only the registry's type, so it cannot tell a read from a write.
+        changed: "unknown",
+        failure,
+        durationMs: Math.round(performance.now() - started),
+      }),
+    });
   }
 
   // `then` stays undefined, or `await` would take the client for a promise and never settle.
@@ -79,7 +98,7 @@ export function createClient<R>(options: ClientOptions): Client<R> {
   const branch = (segments: string[]): unknown =>
     new Proxy(() => {}, {
       get: (_target, key) => step(segments, key),
-      apply: (_target, _this, [input]) => call(segments.join("."), input),
+      apply: (_target, _this, [input, callOptions]) => call(segments.join("."), input, callOptions),
     });
 
   return new Proxy(

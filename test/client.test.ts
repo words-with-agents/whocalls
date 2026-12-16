@@ -96,6 +96,52 @@ describe("createClient", () => {
   });
 });
 
+describe("a call's signal and an answer that is not a Result", () => {
+  it("passes the call's signal to fetch, through a path and through call", async () => {
+    const client = createClient<typeof registry>({
+      baseUrl: "/operations",
+      fetch: (_input, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        }),
+    });
+    const controller = new AbortController();
+    const { signal } = controller;
+    const calls = [client.flags.find({}, { signal }), client.call("flags.find", {}, { signal })];
+    const settled = Promise.allSettled(calls);
+    // The client awaits `headers` before it calls fetch.
+    await new Promise((resolve) => setTimeout(resolve));
+    const reason = new Error("the user left");
+    controller.abort(reason);
+    expect(await settled).toEqual([
+      { status: "rejected", reason },
+      { status: "rejected", reason },
+    ]);
+  });
+
+  it.each([
+    ["an HTML page from a proxy", "<html>Bad gateway</html>", 502, 502],
+    ["an empty body", "", 401, 401],
+    ["a login page with a 200", "<html>Sign in</html>", 200, 502],
+    ["JSON that is not a Result", '{"error":"unauthorized"}', 401, 401],
+  ])("returns a failure for %s", async (_what, body, answered, status) => {
+    const client = createClient<typeof registry>({
+      baseUrl: "/operations",
+      fetch: async () => new Response(body, { status: answered }),
+    });
+    expect(await client.flags.find({})).toMatchObject({
+      ok: false,
+      operation: "flags.find",
+      changed: "unknown",
+      failure: {
+        code: "WHOCALLS_BAD_RESPONSE",
+        why: `/operations answered flags.find with HTTP ${answered} and no whocalls Result.`,
+        status,
+      },
+    });
+  });
+});
+
 describe("createClient as a value", () => {
   it("is not a thenable, so an async function can return it", async () => {
     const returned = await (async () => client)();
