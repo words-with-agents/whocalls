@@ -20,7 +20,7 @@ function read(name: string, extra: Partial<Operation> = {}): Operation {
       description: "Reads something.",
       input: empty,
       run: () => null,
-      mcp: { tool: name.replaceAll(".", "_"), title: name },
+      mcp: { tool: name.replace(/[.-]/g, "_"), title: name },
     }),
     ...extra,
   } as Operation;
@@ -51,14 +51,32 @@ describe("createRegistry", () => {
     expect(createRegistry([read("a.b"), write("a.c")], options).operations).toHaveLength(2);
   });
 
-  it.each(["flags", "Flags.set", "flags..set", "flags.set-all", "1flags.set", "flags.set."])(
-    "rejects the malformed name %s",
-    (name) => {
-      const error = definitionError([read(name, { mcp: { tool: "x_y", title: "x" } })]);
-      expect(error.operation).toBe(name);
-      expect(error.message).toMatch(/lowercase segments/);
-    },
-  );
+  it("accepts kebab-case segments", () => {
+    const names = ["app-env.set", "mcp-connections.revoke", "queue.jobs-retry", "reports.list-all"];
+    expect(
+      createRegistry(
+        names.map((name) => read(name)),
+        options,
+      ).operations,
+    ).toHaveLength(4);
+  });
+
+  it.each([
+    "flags",
+    "Flags.set",
+    "flags..set",
+    "1flags.set",
+    "flags.set.",
+    "flags.-set",
+    "flags.set-",
+    "flags.set--all",
+    "flags.1set",
+    "app_env.set",
+  ])("rejects the malformed name %s", (name) => {
+    const error = definitionError([read(name, { mcp: { tool: "x_y", title: "x" } })]);
+    expect(error.operation).toBe(name);
+    expect(error.message).toMatch(/lowercase segments/);
+  });
 
   it("rejects a duplicated name", () => {
     expect(

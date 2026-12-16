@@ -354,7 +354,9 @@ function distance(a: string, b: string): number {
   return previous[b.length] ?? 0;
 }
 
-const NAME = /^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+$/;
+// A segment is kebab case, so it is also a CLI command word: `app-env.set` is `mytool app-env set`.
+const SEGMENT = "[a-z][a-z0-9]*(?:-[a-z0-9]+)*";
+const NAME = new RegExp(`^${SEGMENT}(?:\\.${SEGMENT})+$`);
 const SNAKE_CASE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
 const STRENGTH: Record<Kind, number> = { read: 0, write: 1, destructive: 2 };
 const CATALOG_TOOL_NAMES = new Set<string>(Object.values(CATALOG_TOOLS));
@@ -375,7 +377,7 @@ function assertDefinitions(
     };
     if (!NAME.test(op.name)) {
       fail(
-        'a name is lowercase segments of letters and digits joined by dots, at least two, such as "flags.set".',
+        'a name is two or more lowercase segments joined by dots, each starting with a letter, with single hyphens inside a segment: "flags.set", "app-env.set", "queue.jobs-retry".',
       );
     }
     if (names.has(op.name)) fail("two operations have this name.");

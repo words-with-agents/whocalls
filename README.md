@@ -244,7 +244,7 @@ export async function listFlags(): Promise<string[]> {
 }
 ```
 
-Names and inputs are checked by TypeScript. The client returns the server's `Result` for every status. It throws only when `fetch` does or the body is not JSON. `caller: "ui"` makes the registry treat the call as the UI's, so `exclude.ui` applies.
+Names and inputs are checked by TypeScript. A name segment may have hyphens, as in `app-env.set`: the CLI command is `acme app-env set`, the route `/operations/app-env.set`, and the client reaches it as `client["app-env"].set(input)`. There is no camelCase alias, so a name has one spelling everywhere. The client returns the server's `Result` for every status. It throws only when `fetch` does or the body is not JSON. `caller: "ui"` makes the registry treat the call as the UI's, so `exclude.ui` applies.
 
 ## MCP tools are declared, not derived
 
@@ -743,7 +743,7 @@ export default {
 
 The scan reads text and has no parser. It recognises:
 
-- `client.flags.set(…)`, a chain of at least two lowercase segments and a call, across line breaks and with `?.`.
+- `client.flags.set(…)`, a chain of at least two segments and a call, across line breaks and with `?.`. A segment with a hyphen is read in brackets: `client["app-env"].set(…)`.
 - `client.call("flags.set", …)` with a quoted name.
 
 It cannot see a name built at run time, a client passed around under another identifier, a hand-written `fetch`, or a call made through a helper in another file. It counts calls inside comments, and it cannot tell the actions in one file apart, so `uiSurface` makes one action per file. Anything it reads that is not an operation, such as `client.value.toString()`, shows up as `UNKNOWN_OPERATION` in the check: rename the client or the object.

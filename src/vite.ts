@@ -16,17 +16,21 @@ export interface ScanOptions {
 
 /**
  * Finds the operations each source file calls through the typed client, as text: no parser.
- * It reads `client.flags.set(…)` and `client.call("flags.set", …)` in .ts, .tsx, .js, .vue and
- * .svelte files. It does not see a name built at run time, a client passed under another
+ * It reads `client.flags.set(…)`, `client["app-env"].set(…)` and `client.call("flags.set", …)`
+ * in .ts, .tsx, .js, .vue and .svelte files. It does not see a name built at run time, a client passed under another
  * identifier, or a hand-written `fetch`, and it counts calls inside comments.
  */
 export function scanClientCalls(options: ScanOptions): ClientScan {
   const root = resolve(options.root);
   const clients = (options.client ?? ["client"]).map((id) => id.replace(/[$]/g, "\\$&"));
   const ids = `(?<![\\w$.])(?:${clients.join("|")})`;
-  const chain = new RegExp(`${ids}((?:\\s*\\??\\.\\s*[a-z][a-z0-9]*){2,})\\s*\\(`, "g");
+  const segment = "[a-z][a-z0-9]*(?:-[a-z0-9]+)*";
+  // `.flags` or, for a segment with a hyphen, `["app-env"]`, each optionally behind `?.`.
+  const quoted = ['"', "'", "`"].map((quote) => `${quote}${segment}${quote}`).join("|");
+  const step = `\\s*(?:\\??\\.\\s*[a-z][a-z0-9]*|(?:\\?\\.)?\\s*\\[\\s*(?:${quoted})\\s*\\])`;
+  const chain = new RegExp(`${ids}((?:${step}){2,})\\s*\\(`, "g");
   const byName = new RegExp(
-    `${ids}\\s*\\??\\.\\s*call\\s*\\(\\s*(["'\`])([a-z][a-z0-9]*(?:\\.[a-z][a-z0-9]*)+)\\1`,
+    `${ids}\\s*\\??\\.\\s*call\\s*\\(\\s*(["'\`])(${segment}(?:\\.${segment})+)\\1`,
     "g",
   );
 
@@ -40,7 +44,8 @@ export function scanClientCalls(options: ScanOptions): ClientScan {
       const source = readFileSync(join(root, file), "utf8");
       const calls = new Set<string>();
       for (const match of source.matchAll(chain)) {
-        calls.add(match[1]!.replace(/[\s?]/g, "").slice(1));
+        const segments = [...match[1]!.matchAll(/[a-z][a-z0-9-]*/g)].map(([word]) => word);
+        calls.add(segments.join("."));
       }
       for (const match of source.matchAll(byName)) calls.add(match[2]!);
       if (calls.size > 0) scan[file] = [...calls].sort();

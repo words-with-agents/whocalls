@@ -47,7 +47,7 @@ type Caller = "cli" | "mcp" | "http" | "ui" | (string & {});
 
 /** `Input` is what the handler gets after validation, `Accepts` what a caller sends, which differs when the schema has defaults. */
 interface OperationDefinition<App, Input, Output, Accepts = Input> {
-  /** Lowercase segments of letters and digits, each starting with a letter, joined by dots: `flags.set`, `teams.members.invite`. At least two segments. */
+  /** Two or more segments joined by dots. A segment is kebab case: lowercase letters and digits, starting with a letter, with single hyphens inside (`flags.set`, `app-env.set`, `queue.jobs-retry`). */
   name: string;
   kind: Kind;
   /** One line for lists: CLI command tables, the MCP catalog search. Defaults to the first sentence of `description`. */
@@ -274,7 +274,7 @@ await client.flags.set({ environment: "production", flag: "checkout", state: "of
 await client.call("flags.set", input);
 ```
 
-The client is a `Proxy`: property access builds the dotted name and a call posts to `<baseUrl>/<name>`. `caller: "ui"` sends `whocalls-caller: ui`. `fetch` defaults to the global one and `headers` are sent on every call; a function runs before each call, for a token that rotates. It returns the server's `Result` for every status and throws only when `fetch` does or the body is not JSON. Types come from the registry type only (`OperationName`, `OperationInput`, `OperationOutput`), so a UI imports the registry as a type and ships none of its code. `call` and `then` are reserved: an operation whose first segment is `call` is reachable only through `client.call(name, input)`, and `then` is undefined on the client and on every branch, so `await` and an async function that returns the client do not take it for a promise.
+The client is a `Proxy`: property access builds the dotted name and a call posts to `<baseUrl>/<name>`. A segment with a hyphen is a property in brackets, `client["app-env"].set(input)`, and the route is the name as it is, `<baseUrl>/app-env.set`. There is no camelCase alias such as `client.appEnv.set`: a name has one spelling in the CLI, the routes, the client and the scan, so a search for it finds every use. `caller: "ui"` sends `whocalls-caller: ui`. `fetch` defaults to the global one and `headers` are sent on every call; a function runs before each call, for a token that rotates. It returns the server's `Result` for every status and throws only when `fetch` does or the body is not JSON. Types come from the registry type only (`OperationName`, `OperationInput`, `OperationOutput`), so a UI imports the registry as a type and ships none of its code. `call` and `then` are reserved: an operation whose first segment is `call` is reachable only through `client.call(name, input)`, and `then` is undefined on the client and on every branch, so `await` and an async function that returns the client do not take it for a promise.
 
 ## CLI
 
@@ -289,7 +289,7 @@ createCli(registry, {
 }
 ```
 
-- The command is the name's segments (`flags.set` → `mytool flags set`), or `cli.command`. Command words lead the line, then the flags.
+- The command is the name's segments (`flags.set` → `mytool flags set`, `app-env.set` → `mytool app-env set`), or `cli.command`. Command words lead the line, then the flags.
 - Flags come from the input's JSON Schema: one `--kebab-case` flag per top-level property; booleans take no value and have `--no-`; an `enum` flag takes one of its values; arrays repeat; objects and anything else take JSON. `cli.positional` names properties filled by position; one that names no input property throws in `createCli`. `--input <json | @file | ->` passes the whole input, and flags override it. A property whose flag would be a global flag, or one of readerly's (`--format`, `--max-chars`, `--full`, `--verbose`, `--quiet`, `--color`, `--non-interactive`), throws in `createCli`.
 - Global flags: `--help`, `--version`, `--json`, `--yes`, `--read-only`, `--input`. Argument parsing uses `node:util` `parseArgs`.
 - `--version` prints the registry's `version`.
@@ -344,7 +344,7 @@ whocallsUi({ root?, include?, client?, output? }): VitePlugin
 
 It recognises two patterns on a client identifier that is not itself a property of something else (`this.client` is fine, `myclient` is not):
 
-- a member chain of at least two lowercase segments followed by a call, across line breaks and with `?.`: `client.flags.set(…)` is `flags.set`;
+- a member chain of at least two segments followed by a call, across line breaks and with `?.`, where a segment is `.name` or a quoted kebab-case segment in brackets: `client.flags.set(…)` is `flags.set`, `client["app-env"].set(…)` is `app-env.set`;
 - `client.call("flags.set", …)` with a quoted literal name.
 
 It does not see a name built at run time, a client passed around under another identifier, a hand-written `fetch`, or an operation reached through a helper in another file. It counts calls inside comments and cannot tell actions in one file apart. Anything it reads that is not an operation, such as `client.value.toString()`, shows up as `UNKNOWN_OPERATION` in the check, which is the cue to rename the client or the object.
