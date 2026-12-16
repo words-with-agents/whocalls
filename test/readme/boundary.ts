@@ -6,8 +6,9 @@ import { createApp, registry, type App } from "./registry.ts";
 // An adapter takes a call the way its interface would. `ctx` lacks `caller`: the adapter sets it.
 const http: BoundaryAdapter<App> = {
   name: "http",
-  async call(name, input, ctx) {
-    const handler = createHttpHandler(registry, { context: () => ctx });
+  // `probing` is the copy checkBoundary made, with its write handlers swapped for a probe.
+  async call(probing, name, input, ctx) {
+    const handler = createHttpHandler(probing, { context: () => ctx });
     const response = await handler.fetch(
       new Request(`https://flags.example/operations/${name}`, {
         method: "POST",

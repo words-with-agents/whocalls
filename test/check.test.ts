@@ -15,9 +15,9 @@ import {
   type Problem,
   type SurfaceEntry,
 } from "../src/check.ts";
-import type { CallContext } from "../src/index.ts";
+import { createRegistry, type CallContext, type Result } from "../src/index.ts";
 import { createApp, type App } from "./example/app.ts";
-import { registry } from "./example/registry.ts";
+import { operations, registry } from "./example/registry.ts";
 
 const described = (...names: string[]): McpTool["inputSchema"] => ({
   type: "object",
@@ -304,12 +304,12 @@ describe("checkBoundary", () => {
 
   const honest = (caller: string): BoundaryAdapter<App> => ({
     name: caller,
-    call: (operation, input, ctx) => registry.call(operation, input, { ...ctx, caller }),
+    call: (probing, operation, input, ctx) => probing.call(operation, input, { ...ctx, caller }),
   });
   const bypassing: BoundaryAdapter<App> = {
     name: "shortcut",
-    async call(operation, input, ctx) {
-      const op = registry.get(operation)!;
+    async call(probing, operation, input, ctx) {
+      const op = probing.get(operation)!;
       const output = await op.run(
         input as never,
         {
@@ -344,11 +344,11 @@ describe("checkBoundary", () => {
     ]);
   });
 
-  it("withholds approval grants and restores the handlers and approval.check", async () => {
-    const approval = { ...registry.options.approval };
-    const setFlag = { ...registry.get("flags.set") };
+  it("withholds approval grants, and keeps probe calls from onCall", async () => {
+    const onCall = vi.fn();
+    const audited = createRegistry(operations, { ...registry.options, onCall });
     const operator = { app: createApp("operator") };
-    const { problems } = await checkBoundary(registry, [honest("cli")], {
+    const { problems } = await checkBoundary(audited, [honest("cli")], {
       denied: operator,
       operations: inputs,
     });
@@ -356,9 +356,39 @@ describe("checkBoundary", () => {
       ["HANDLER_RAN", "cli", "notices.post"],
       ["HANDLER_RAN", "cli", "cache.clear"],
     ]);
-    expect(registry.options.approval).toEqual(approval);
-    expect(registry.get("flags.set")).toEqual(setFlag);
     expect(operator.app.store.notices).toEqual([]);
+    expect(onCall).not.toHaveBeenCalled();
+  });
+
+  it("leaves the registry as it is, so calls running meanwhile write for real", async () => {
+    const before = { options: { ...registry.options }, operations: [...registry.operations] };
+    const app = createApp("operator");
+    const meanwhile: Result[] = [];
+    // Each probe call is a moment another request could reach the same registry.
+    const busy: BoundaryAdapter<App> = {
+      name: "cli",
+      async call(probing, operation, input, ctx) {
+        meanwhile.push(
+          await registry.call(
+            "notices.post",
+            { text: `during ${operation}` },
+            { caller: "cli", app, user: { id: "u1" } },
+          ),
+        );
+        return probing.call(operation, input, { ...ctx, caller: "cli" });
+      },
+    };
+    await checkBoundary(registry, [busy], { denied, operations: inputs });
+    expect(meanwhile.map((result) => result.ok && result.changed)).toEqual([
+      "yes",
+      "yes",
+      "yes",
+      "yes",
+    ]);
+    expect(app.store.notices).toHaveLength(4);
+    expect(registry.options).toEqual(before.options);
+    expect(registry.operations).toEqual(before.operations);
+    expect(registry.operations.every((op, i) => op === before.operations[i])).toBe(true);
   });
 
   it("warns when an input never got past validation", async () => {

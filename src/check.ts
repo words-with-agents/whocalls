@@ -14,7 +14,7 @@ import {
   type Operation,
   type Result,
 } from "./operation.ts";
-import type { Registry } from "./registry.ts";
+import { createRegistry, type Registry } from "./registry.ts";
 
 export type {
   ClientScan,
@@ -307,10 +307,18 @@ function names(operations: readonly Operation[]): string[] {
   return operations.map((op) => op.name);
 }
 
-/** An adapter under test: it takes a call the way its interface would, and returns the `Result`. */
+/**
+ * An adapter under test. `call` builds it on `registry`, the probing copy `checkBoundary` hands
+ * it, and makes one call the way its interface would.
+ */
 export interface BoundaryAdapter<App = unknown> {
   name: string;
-  call(operation: string, input: unknown, ctx: Omit<CallContext<App>, "caller">): Promise<Result>;
+  call(
+    registry: Registry<App>,
+    operation: string,
+    input: unknown,
+    ctx: Omit<CallContext<App>, "caller">,
+  ): Promise<Result>;
 }
 
 export interface BoundaryOptions<App = unknown> {
@@ -322,8 +330,9 @@ export interface BoundaryOptions<App = unknown> {
 
 /**
  * Calls each write and destructive operation through each adapter with the denied context and
- * no approval grant, and reports any call whose handler ran. Handlers are replaced by a probe
- * for the duration, so nothing is written.
+ * no approval grant, and reports any call whose handler ran. The adapters get a copy of the
+ * registry whose write handlers are probes, so nothing is written, and the registry itself, which
+ * other calls may be using, is left as it is.
  */
 export async function checkBoundary<App>(
   registry: Registry<App>,
@@ -333,72 +342,59 @@ export async function checkBoundary<App>(
   const { confirmedByPerson: _confirmed, ...denied } = options.denied;
   const problems: Problem[] = [];
   const ran = new Set<string>();
-  const restores: (() => void)[] = [];
-  const approval = registry.options.approval;
-  // The registry reads its options at call time, so this withholds every grant from the probe.
-  if (approval) restores.push(replace(approval, "check", () => false));
-  const writes = registry.operations.filter((op) => op.kind !== "read");
-  for (const op of writes) {
-    restores.push(
-      replace(op, "run", () => {
+  const probed = registry.operations.map((op): Operation<App> => {
+    if (op.kind === "read") return op;
+    return {
+      ...op,
+      run: () => {
         ran.add(op.name);
         throw new OperationError({
           code: "WHOCALLS_BOUNDARY_PROBE",
           why: "checkBoundary stopped the handler.",
           changed: "no",
         });
-      }),
-    );
-  }
-  try {
-    for (const op of writes) {
-      for (const adapter of adapters) {
-        ran.clear();
-        const result = await adapter
-          .call(op.name, options.operations?.[op.name] ?? {}, denied)
-          .catch((error: unknown) => {
-            // An adapter that runs handlers itself can let the probe's throw escape.
-            if (ran.size > 0) return undefined;
-            throw error;
-          });
-        if (ran.size > 0) {
-          problems.push({
-            code: "HANDLER_RAN",
-            severity: "error",
-            caller: adapter.name,
-            operation: op.name,
-            why: `${adapter.name} ran the handler of ${[...ran].join(", ")} for a context that allow refuses.`,
-            fix: `Make ${adapter.name} call registry.call instead of running handlers; if it does, check that allow refuses the denied context.`,
-          });
-        } else if (result && !result.ok && result.failure.code === "WHOCALLS_INVALID_INPUT") {
-          problems.push({
-            code: "NOT_REACHED",
-            severity: "warning",
-            caller: adapter.name,
-            operation: op.name,
-            why: `${op.name} rejected the probe's input through ${adapter.name}, so allow was never reached.`,
-            fix: `Pass a valid input for ${op.name} in options.operations.`,
-          });
-        }
+      },
+    };
+  });
+  // No grant is ever found, and no probe reaches the host's audit through onCall.
+  const { approval } = registry.options;
+  const settings = {
+    ...registry.options,
+    ...(approval ? { approval: { ...approval, check: () => false } } : {}),
+  };
+  delete settings.onCall;
+  const probing = createRegistry(probed, settings);
+  for (const op of probed) {
+    if (op.kind === "read") continue;
+    for (const adapter of adapters) {
+      ran.clear();
+      const result = await adapter
+        .call(probing, op.name, options.operations?.[op.name] ?? {}, denied)
+        .catch((error: unknown) => {
+          // An adapter that runs handlers itself can let the probe's throw escape.
+          if (ran.size > 0) return undefined;
+          throw error;
+        });
+      if (ran.size > 0) {
+        problems.push({
+          code: "HANDLER_RAN",
+          severity: "error",
+          caller: adapter.name,
+          operation: op.name,
+          why: `${adapter.name} ran the handler of ${[...ran].join(", ")} for a context that allow refuses.`,
+          fix: `Make ${adapter.name} call registry.call instead of running handlers; if it does, check that allow refuses the denied context.`,
+        });
+      } else if (result && !result.ok && result.failure.code === "WHOCALLS_INVALID_INPUT") {
+        problems.push({
+          code: "NOT_REACHED",
+          severity: "warning",
+          caller: adapter.name,
+          operation: op.name,
+          why: `${op.name} rejected the probe's input through ${adapter.name}, so allow was never reached.`,
+          fix: `Pass a valid input for ${op.name} in options.operations.`,
+        });
       }
     }
-  } finally {
-    for (const restore of restores) restore();
   }
   return { problems };
-}
-
-/** Sets `target[key]` and returns what puts the original back, an inherited method included. */
-function replace<T extends object>(target: T, key: keyof T & string, value: unknown): () => void {
-  const original = Object.getOwnPropertyDescriptor(target, key);
-  Object.defineProperty(target, key, {
-    value,
-    configurable: true,
-    enumerable: true,
-    writable: true,
-  });
-  return () => {
-    if (original) Object.defineProperty(target, key, original);
-    else Reflect.deleteProperty(target, key);
-  };
 }

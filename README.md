@@ -623,7 +623,7 @@ Pass `mcpToolList: checkMcpToolList` from [is-mcp-ok](https://github.com/words-w
 
 ### The boundary
 
-`checkInterfaces` reads what is served. `checkBoundary` checks what happens on a call: it calls every write and destructive operation through each adapter you give it, with a context that `allow` refuses and no approval grant. It reports any call whose handler ran. For the duration it swaps each handler for a probe, so nothing is written.
+`checkInterfaces` reads what is served. `checkBoundary` checks what happens on a call: it calls every write and destructive operation through each adapter you give it, with a context that `allow` refuses and no approval grant. It reports any call whose handler ran. Each adapter is built on a copy of the registry whose write handlers are probes and whose `approval.check` grants nothing, so nothing is written, nothing reaches `onCall`, and the registry itself is untouched while other requests use it.
 
 <!-- example: boundary.ts -->
 
@@ -636,8 +636,9 @@ import { createApp, registry, type App } from "./registry.ts";
 // An adapter takes a call the way its interface would. `ctx` lacks `caller`: the adapter sets it.
 const http: BoundaryAdapter<App> = {
   name: "http",
-  async call(name, input, ctx) {
-    const handler = createHttpHandler(registry, { context: () => ctx });
+  // `probing` is the copy checkBoundary made, with its write handlers swapped for a probe.
+  async call(probing, name, input, ctx) {
+    const handler = createHttpHandler(probing, { context: () => ctx });
     const response = await handler.fetch(
       new Request(`https://flags.example/operations/${name}`, {
         method: "POST",
