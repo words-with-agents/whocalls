@@ -195,25 +195,30 @@ interface Failure {
 createMcpServer(registry, {
   version: string,
   instructions?: string,
-  context(request: Request | undefined): Omit<CallContext<App>, "caller"> | Promise<...>,
+  /** `request` is undefined for stdio. MCP never sets `confirmedByPerson`. */
+  context(request: Request | undefined): Omit<CallContext<App>, "caller" | "confirmedByPerson"> | Promise<...>,
+  /** Origins a browser may call `fetch` from besides the server's own. */
+  origins?: string[],
 }): {
-  /** Streamable HTTP, stateless: POST with JSON-RPC, JSON responses. */
+  /** Streamable HTTP, stateless: one JSON-RPC message per POST, answered with JSON. */
   fetch(request: Request): Promise<Response>;
-  /** One JSON-RPC message in, its response out, for stdio and tests. */
-  handle(message: unknown, request?: Request): Promise<unknown>;
-  /** Serves stdio: newline-delimited JSON-RPC on the given streams. */
+  /** One JSON-RPC message in, its response out (`undefined` for a notification), for tests and other transports. */
+  handle(message: unknown, request?: Request): Promise<JsonRpcResponse | undefined>;
+  /** Serves stdio: newline-delimited JSON-RPC on the given streams, or the process's stdin and stdout. */
   stdio(io?: { input: ReadableStream<Uint8Array>; output: WritableStream<Uint8Array> }): Promise<void>;
-  /** The `tools/list` result for this context. */
-  listTools(ctx?): Promise<McpTool[]>;
+  /** The `tools/list` result for the context of `request`, or the stdio context. */
+  listTools(request?: Request): Promise<McpTool[]>;
 }
 ```
 
-- Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`. Follow the current MCP specification at https://modelcontextprotocol.io/specification and negotiate the protocol version the client sends when it is one the server knows.
-- `tools/list` has one tool per operation with `mcp.tool` that `allow` permits. `name` and `title` come from the definition, `description` from the operation, `inputSchema` from Standard JSON Schema (target `draft-2020-12`), `annotations` from the kind: `readOnlyHint`, `destructiveHint`, `idempotentHint`.
-- When at least one listed operation is `catalog: true`, four more tools appear: `search_operations` (query, returns names and summaries), `describe_operation` (name, returns description and input schema), `run_read_operation` and `run_write_operation` (name and input). `run_read_operation` refuses any call that is not read-only at the server. The search tool's description names the groups the catalog covers.
-- A `via` operation never appears and cannot be called by name over MCP.
-- A successful call returns the message, or the output as JSON when there is none, as text content, and the output as `structuredContent` when it is an object. A failure returns `isError: true` with `why`, `fix` and whether anything changed, as text.
-- `WHOCALLS_APPROVAL_REQUIRED` with an `approvalUrl` uses URL mode elicitation as the specification defines it for the negotiated version, and falls back to an `isError` result that carries the URL.
+- Revisions: the current one, `2026-07-28`, and the two before it, `2025-11-25` and `2025-06-18`. A request whose `_meta` names `io.modelcontextprotocol/protocolVersion` is a `2026-07-28` request: it needs `_meta["io.modelcontextprotocol/clientCapabilities"]` (else `-32602`), and its methods are `server/discover`, `tools/list` and `tools/call`, each result with `resultType`. Any other version there gets `-32022` with the supported versions. A request without it uses `initialize` (which picks the client's version when it is one of the two, else `2025-11-25`), `notifications/initialized`, `ping`, `tools/list` and `tools/call`. None of the three revisions allows batches, so a batch gets `-32600`. Unknown methods get `-32601`, malformed requests `-32600`, unparsable JSON `-32700`, a throwing `context` or `allow` `-32603` without its message.
+- HTTP: `POST` only; `GET` and `DELETE` get 405, since the server offers no stream and keeps no session. A notification gets 202 with no body. An `Origin` that is neither the server's own nor in `origins` gets 403; a request without one passes. A `2026-07-28` request must repeat its version, method and, for `tools/call`, tool name in `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` (else 400 and `-32020`), and its errors use the revision's statuses: 404 for an unknown method, 500 for an internal error, 400 otherwise. An older request with an unknown `MCP-Protocol-Version` gets 400. The request's `signal` is the call's when the context gives none, since closing the stream cancels the request.
+- stdio keeps the `initialize` state of its connection, runs requests side by side, answers a broken line with `-32700` and goes on. It is the only place `mcp.ts` loads Node (`node:stream`, `node:process`), lazily and only when no streams are given.
+- `tools/list` has one tool per operation with `mcp.tool` that `registry.list` returns for the context, so list and call agree. `name` and `title` come from the definition, `description` from the operation, `inputSchema` from Standard JSON Schema (target `draft-2020-12`), `annotations` from the kind: `title`, `readOnlyHint`, and for writes `destructiveHint` and `idempotentHint`. `createMcpServer` throws an `OperationDefinitionError` for a tool or catalog operation whose input schema is not `type: "object"`. Operations declare no output schema, so tools have no `outputSchema`.
+- When at least one listed operation is `catalog: true`, `search_operations` (query, matched against names and summaries; returns names, kinds and summaries), `describe_operation` (name; returns description and input schema) and `run_read_operation` (name and input) appear, and `run_write_operation` too when a listed catalog operation writes and the context is not read-only. `run_read_operation` calls with `readOnly: true`, so the pipeline refuses anything that writes. The runners and `describe_operation` take only catalog operations listed for the context, and answer any other name with `WHOCALLS_NOT_IN_CATALOG`. The search tool's description names the groups the catalog covers.
+- A `via` or excluded operation never appears, and its name or any unknown tool name gets `-32602 Unknown tool`.
+- A call returns the `Result` as `structuredContent`, and as text the message, or the output as JSON when there is none. A failure adds `isError: true` and its text is `CODE: why`, `fix: ...` and `changed: no | unknown`, one per line. Invalid input is such a failure, so the model can correct it.
+- `WHOCALLS_APPROVAL_REQUIRED` with an `approvalUrl` uses URL mode elicitation when the client declared `elicitation.url`: in `2026-07-28` an `input_required` result with an `elicitation/create` input request under the key `approval`, and in `2025-11-25` over stdio, where the server remembers the capability, the `-32042` error. The client retries after the person approves, and `approval.check` decides. A `2026-07-28` retry that carries `inputResponses` and is still unapproved, any other client, and stateless HTTP before `2026-07-28` get the `isError` result that carries the URL.
 - With `readOnly` in the context, write tools are not listed and are refused when called.
 
 ## HTTP and the typed client

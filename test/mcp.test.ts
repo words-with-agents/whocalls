@@ -1,0 +1,714 @@
+import { toStandardJsonSchema } from "@valibot/to-json-schema";
+import { checkMcpToolList, fetchMcpToolList } from "is-mcp-ok";
+import * as v from "valibot";
+import { describe, expect, it } from "vite-plus/test";
+import { checkInterfaces, mcpSurface } from "../src/check.ts";
+import {
+  createRegistry,
+  defineOperation,
+  OperationDefinitionError,
+  type Registry,
+} from "../src/index.ts";
+import {
+  createMcpServer,
+  type JsonRpcResponse,
+  type McpCallContext,
+  type McpServer,
+} from "../src/mcp.ts";
+import { createApp, type App } from "./example/app.ts";
+import { grantKey, operations, registry } from "./example/registry.ts";
+
+const URL_ = "http://flags.test/mcp";
+const MODERN = "2026-07-28";
+const VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities";
+
+const staging = { environment: "staging", flag: "checkout", state: "off" };
+const production = { environment: "production", flag: "checkout", state: "off" };
+
+function setup(ctx: Partial<McpCallContext<App>> = {}, flags: Registry<App> = registry) {
+  const app = ctx.app ?? createApp();
+  const server = createMcpServer(flags, {
+    version: "1.2.3",
+    instructions: "Find a flag before you set it.",
+    context: () => ({ user: { id: "u1", name: "Ada" }, ...ctx, app }),
+    origins: ["https://console.flags.test"],
+  });
+  return { app, server };
+}
+
+function post(server: McpServer, body: unknown, headers: Record<string, string> = {}) {
+  return server.fetch(
+    new Request(URL_, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...headers,
+      },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+    }),
+  );
+}
+
+/** A 2026-07-28 request over HTTP, with the headers that repeat its body. */
+async function modern(
+  server: McpServer,
+  method: string,
+  params: Record<string, unknown> = {},
+  capabilities: Record<string, unknown> = {},
+) {
+  const response = await post(
+    server,
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method,
+      params: { ...params, _meta: { [VERSION_KEY]: MODERN, [CAPABILITIES_KEY]: capabilities } },
+    },
+    {
+      "mcp-protocol-version": MODERN,
+      "mcp-method": method,
+      ...(typeof params.name === "string" ? { "mcp-name": params.name } : {}),
+    },
+  );
+  return { status: response.status, body: (await response.json()) as JsonRpcResponse };
+}
+
+/** A legacy request through `handle`. */
+async function rpc(server: McpServer, method: string, params?: Record<string, unknown>) {
+  const response = await server.handle({ jsonrpc: "2.0", id: 7, method, params });
+  if (!response) throw new Error(`no response to ${method}`);
+  return response;
+}
+
+function resultOf(response: JsonRpcResponse) {
+  if ("error" in response) throw new Error(`expected a result, got ${JSON.stringify(response)}`);
+  return response.result;
+}
+
+function errorOf(response: JsonRpcResponse) {
+  if (!("error" in response)) throw new Error(`expected an error, got ${JSON.stringify(response)}`);
+  return response.error;
+}
+
+interface ToolResult {
+  content: { type: "text"; text: string }[];
+  structuredContent: Record<string, unknown>;
+  isError?: true;
+}
+
+async function call(server: McpServer, name: string, args: Record<string, unknown> = {}) {
+  return resultOf(
+    await rpc(server, "tools/call", { name, arguments: args }),
+  ) as unknown as ToolResult;
+}
+
+const toolNames = async (server: McpServer) => (await server.listTools()).map((tool) => tool.name);
+
+describe("handshake", () => {
+  it("answers server/discover for 2026-07-28 over fetch", async () => {
+    const { server } = setup();
+    const { status, body } = await modern(server, "server/discover");
+    expect(status).toBe(200);
+    expect(resultOf(body)).toEqual({
+      resultType: "complete",
+      supportedVersions: [MODERN],
+      capabilities: { tools: {} },
+      instructions: "Find a flag before you set it.",
+      _meta: { "io.modelcontextprotocol/serverInfo": { name: "flags", version: "1.2.3" } },
+    });
+  });
+
+  it("negotiates initialize for the two revisions before it", async () => {
+    const { server } = setup();
+    for (const version of ["2025-11-25", "2025-06-18"]) {
+      const response = await post(server, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: version,
+          capabilities: {},
+          clientInfo: { name: "t", version: "0" },
+        },
+      });
+      expect(response.status).toBe(200);
+      expect(resultOf((await response.json()) as JsonRpcResponse)).toEqual({
+        protocolVersion: version,
+        capabilities: { tools: {} },
+        serverInfo: { name: "flags", version: "1.2.3" },
+        instructions: "Find a flag before you set it.",
+      });
+    }
+    const older = resultOf(await rpc(server, "initialize", { protocolVersion: "2024-11-05" }));
+    expect(older.protocolVersion).toBe("2025-11-25");
+  });
+
+  it("accepts notifications with 202 and no body, and answers ping", async () => {
+    const { server } = setup();
+    const response = await post(server, { jsonrpc: "2.0", method: "notifications/initialized" });
+    expect(response.status).toBe(202);
+    expect(await response.text()).toBe("");
+    expect(await rpc(server, "ping")).toEqual({ jsonrpc: "2.0", id: 7, result: {} });
+  });
+
+  it("answers GET and DELETE with 405, since it offers no stream and no session", async () => {
+    const { server } = setup();
+    for (const method of ["GET", "DELETE"]) {
+      const response = await server.fetch(new Request(URL_, { method }));
+      expect(response.status).toBe(405);
+      expect(response.headers.get("allow")).toBe("POST");
+    }
+  });
+
+  it("refuses a foreign Origin with 403, and lets its own and listed origins through", async () => {
+    const { server } = setup();
+    const ping = { jsonrpc: "2.0", id: 1, method: "ping" };
+    expect((await post(server, ping, { origin: "https://evil.test" })).status).toBe(403);
+    expect((await post(server, ping, { origin: "http://flags.test" })).status).toBe(200);
+    expect((await post(server, ping, { origin: "https://console.flags.test" })).status).toBe(200);
+  });
+});
+
+describe("tools/list", () => {
+  it("lists declared tools and the catalog, and never via, excluded or not-allowed operations", async () => {
+    const { server } = setup();
+    expect(await toolNames(server)).toEqual([
+      "find_flags",
+      "set_flag",
+      "search_operations",
+      "describe_operation",
+      "run_read_operation",
+    ]);
+    const viewer = setup({ app: createApp("viewer") }).server;
+    expect(await toolNames(viewer)).not.toContain("set_flag");
+  });
+
+  it("gives each tool its title, description, input schema and hints from the kind", async () => {
+    const { server } = setup();
+    const { body } = await modern(server, "tools/list");
+    const { tools } = resultOf(body) as { tools: Record<string, unknown>[] };
+    expect(resultOf(body).resultType).toBe("complete");
+    expect(tools[1]).toMatchObject({
+      name: "set_flag",
+      title: "Set a flag",
+      description: registry.get("flags.set")?.description,
+      inputSchema: {
+        type: "object",
+        properties: { environment: { enum: ["staging", "production"] }, state: {} },
+        required: ["environment", "flag", "state"],
+      },
+      annotations: {
+        title: "Set a flag",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+      },
+    });
+    expect(tools[0]?.annotations).toEqual({ title: "Find flags", readOnlyHint: true });
+    expect(tools[2]?.description).toMatch(/in these groups: flags\./);
+  });
+
+  it("leaves write tools out in read-only mode", async () => {
+    expect(await toolNames(setup({ readOnly: true }).server)).toEqual([
+      "find_flags",
+      "search_operations",
+      "describe_operation",
+      "run_read_operation",
+    ]);
+  });
+
+  it("throws at startup for a tool whose input is not an object", () => {
+    const operation = defineOperation();
+    const scalar = createRegistry(
+      [
+        operation({
+          name: "echo.say",
+          kind: "read",
+          description: "Says it.",
+          input: toStandardJsonSchema(v.string()),
+          run: (input) => input,
+          mcp: { tool: "say", title: "Say" },
+        }),
+      ],
+      { name: "echo", callers: ["mcp"] },
+    );
+    expect(() =>
+      createMcpServer(scalar, { version: "1", context: () => ({ app: undefined }) }),
+    ).toThrow(OperationDefinitionError);
+  });
+
+  // A `write` serves destructiveHint: false, as MCP defines it for an additive update, and the
+  // Connectors Directory asks every tool for one true hint; is-mcp-ok warns MCP0002 for that alone.
+  const directoryWarning = [{ code: "MCP0002", tool: "set_flag" }];
+
+  it("passes is-mcp-ok, read over Streamable HTTP", async () => {
+    const { server } = setup();
+    const list = await fetchMcpToolList(URL_, {
+      fetch: (input, init) => server.fetch(new Request(input, init)),
+    });
+    expect(list.tools.map((tool) => tool.name)).toEqual(await toolNames(server));
+    const findings = checkMcpToolList(list).filter((finding) => finding.severity !== "info");
+    expect(findings.map(({ code, tool }) => ({ code, tool }))).toEqual(directoryWarning);
+  });
+
+  it("passes checkInterfaces with no MCP problem", async () => {
+    const { server } = setup();
+    const { problems } = checkInterfaces(
+      registry,
+      { mcp: mcpSurface(registry, await server.listTools()) },
+      { mcpToolList: checkMcpToolList },
+    );
+    expect(
+      problems
+        .filter((problem) => problem.caller === "mcp")
+        .map(({ code, entry }) => ({ code, tool: entry })),
+    ).toEqual(directoryWarning);
+  });
+});
+
+describe("tools/call", () => {
+  it("runs a read and returns the output as text and the Result as structured content", async () => {
+    const { server } = setup();
+    const result = await call(server, "find_flags", { query: "dark" });
+    const flags = [{ environment: "production", flag: "dark-mode", state: "off" }];
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0]!.text)).toEqual({ flags });
+    expect(result.structuredContent).toMatchObject({
+      ok: true,
+      operation: "flags.find",
+      changed: "no",
+      output: { flags },
+    });
+  });
+
+  it("runs a write through the registry and says what changed", async () => {
+    const { app, server } = setup();
+    const result = await call(server, "set_flag", staging);
+    expect(result.content).toEqual([{ type: "text", text: "checkout is now off in staging." }]);
+    expect(result.structuredContent).toMatchObject({ ok: true, changed: "yes" });
+    expect(app.store.notices).toEqual(["checkout is off in staging."]);
+    const again = await call(server, "set_flag", staging);
+    expect(again.structuredContent).toMatchObject({
+      changed: "no",
+      message: "checkout was already off.",
+    });
+  });
+
+  it("returns invalid input as a tool error the model can correct", async () => {
+    const { server } = setup();
+    const result = await call(server, "set_flag", { environment: "dev" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toMatch(
+      /^WHOCALLS_INVALID_INPUT: flags\.set rejected its input/,
+    );
+    expect(result.content[0]?.text).toMatch(/\nfix: Correct each field .*\nchanged: no$/);
+    expect(result.structuredContent).toMatchObject({
+      ok: false,
+      failure: {
+        code: "WHOCALLS_INVALID_INPUT",
+        issues: [{ path: "environment" }, { path: "flag" }, { path: "state" }],
+      },
+    });
+  });
+
+  it("answers an unknown, via or excluded tool name with -32602", async () => {
+    const { server } = setup();
+    for (const name of ["post_notice", "notices.post", "clear_cache", "nope"]) {
+      expect(errorOf(await rpc(server, "tools/call", { name }))).toEqual({
+        code: -32602,
+        message: `Unknown tool: ${name}`,
+      });
+    }
+  });
+
+  it("refuses a write in read-only mode and when allow refuses", async () => {
+    const readOnly = setup({ readOnly: true });
+    const refused = await call(readOnly.server, "set_flag", staging);
+    expect(refused).toMatchObject({
+      isError: true,
+      structuredContent: { failure: { code: "WHOCALLS_READ_ONLY" } },
+    });
+    expect(readOnly.app.store.flags[0]?.state).toBe("on");
+    const viewer = setup({ app: createApp("viewer") });
+    const denied = await call(viewer.server, "set_flag", staging);
+    expect(denied.content[0]?.text).toMatch(
+      /^WHOCALLS_NOT_ALLOWED: .*\nfix: It needs the operator role\.\nchanged: no$/,
+    );
+  });
+});
+
+describe("approval", () => {
+  const urlPattern = /^https:\/\/flags\.example\/approve\?operation=flags\.set&input=[0-9a-f]{64}$/;
+
+  it("returns the approval URL in a tool error when the client has no URL elicitation", async () => {
+    const { app, server } = setup();
+    const result = await call(server, "set_flag", production);
+    expect(result.isError).toBe(true);
+    const failure = (result.structuredContent as { failure: { approvalUrl: string } }).failure;
+    expect(failure.approvalUrl).toMatch(urlPattern);
+    expect(result.content[0]?.text).toContain(failure.approvalUrl);
+    expect(app.store.flags[1]?.state).toBe("on");
+  });
+
+  it("takes no approval from the tool input", async () => {
+    const { app, server } = setup();
+    for (const flag of ["confirm", "approved", "confirmedByPerson", "force"]) {
+      const result = await call(server, "set_flag", { ...production, [flag]: true });
+      expect(result.structuredContent).toMatchObject({
+        failure: { code: "WHOCALLS_APPROVAL_REQUIRED" },
+      });
+    }
+    expect(app.store.flags[1]?.state).toBe("on");
+  });
+
+  it("asks for URL elicitation with input_required in 2026-07-28, then runs once granted", async () => {
+    const { app, server } = setup();
+    const elicitation = { elicitation: { url: {} } };
+    const first = resultOf(
+      (await modern(server, "tools/call", { name: "set_flag", arguments: production }, elicitation))
+        .body,
+    );
+    expect(first).toMatchObject({
+      resultType: "input_required",
+      inputRequests: {
+        approval: {
+          method: "elicitation/create",
+          params: { mode: "url", message: "flags.set needs a person's approval for this input." },
+        },
+      },
+    });
+    const url = (first as { inputRequests: { approval: { params: { url: string } } } })
+      .inputRequests.approval.params.url;
+    expect(url).toMatch(urlPattern);
+
+    const retry = {
+      name: "set_flag",
+      arguments: production,
+      inputResponses: { approval: { action: "accept" } },
+    };
+    const unapproved = resultOf((await modern(server, "tools/call", retry, elicitation)).body);
+    expect(unapproved).toMatchObject({ resultType: "complete", isError: true });
+
+    app.grants.add(grantKey("flags.set", new URL(url).searchParams.get("input")!, undefined));
+    const done = resultOf((await modern(server, "tools/call", retry, elicitation)).body);
+    expect(done).toMatchObject({
+      resultType: "complete",
+      structuredContent: { ok: true, changed: "yes" },
+    });
+    expect(app.store.flags[1]?.state).toBe("off");
+  });
+});
+
+describe("catalog tools", () => {
+  it("searches, describes and runs a catalog read", async () => {
+    const { server } = setup();
+    const search = await call(server, "search_operations", { query: "export" });
+    expect(search.structuredContent).toEqual({
+      operations: [
+        {
+          name: "flags.export",
+          kind: "read",
+          summary: "Exports every flag of an environment as CSV, for audits and spreadsheets.",
+        },
+      ],
+    });
+    expect((await call(server, "search_operations")).structuredContent).toMatchObject({
+      operations: [{ name: "flags.export" }],
+    });
+    const described = await call(server, "describe_operation", { name: "flags.export" });
+    expect(described.structuredContent).toMatchObject({
+      name: "flags.export",
+      kind: "read",
+      inputSchema: { type: "object", required: ["environment"] },
+    });
+    const run = await call(server, "run_read_operation", {
+      name: "flags.export",
+      input: { environment: "production" },
+    });
+    expect(run.content[0]?.text).toBe(JSON.stringify({ csv: "checkout,on\ndark-mode,off" }));
+  });
+
+  it("runs only catalog operations, and refuses tools and via operations by name", async () => {
+    const { app, server } = setup();
+    for (const name of ["flags.set", "notices.post", "cache.clear", "flags.nope"]) {
+      const result = await call(server, "run_read_operation", { name, input: staging });
+      expect(result.structuredContent).toMatchObject({
+        failure: { code: "WHOCALLS_NOT_IN_CATALOG" },
+      });
+      const described = await call(server, "describe_operation", { name });
+      expect(described.isError).toBe(true);
+    }
+    expect(app.store.flags[0]?.state).toBe("on");
+    expect(app.store.notices).toEqual([]);
+  });
+
+  it("checks the catalog tools' own arguments", async () => {
+    const { server } = setup();
+    const result = await call(server, "run_read_operation", {
+      name: "flags.export",
+      input: "production",
+    });
+    expect(result.structuredContent).toMatchObject({
+      failure: {
+        code: "WHOCALLS_INVALID_INPUT",
+        issues: [{ path: "input", message: "expected an object" }],
+      },
+    });
+    expect((await call(server, "describe_operation", {})).isError).toBe(true);
+  });
+
+  describe("with a catalog write", () => {
+    const operation = defineOperation<App>();
+    const archive = operation({
+      name: "flags.archive",
+      kind: "destructive",
+      description: "Archives a flag in every environment.",
+      input: toStandardJsonSchema(
+        v.object({ flag: v.pipe(v.string(), v.description("The flag name.")) }),
+      ),
+      run: (input, ctx) => {
+        ctx.app.store.flags = ctx.app.store.flags.filter((flag) => flag.flag !== input.flag);
+        return { archived: input.flag };
+      },
+      report: (output) => `Archived ${output.archived}.`,
+      mcp: { catalog: true },
+    });
+    const flags = createRegistry([...operations, archive], registry.options);
+
+    it("adds run_write_operation, destructive when a catalog write is", async () => {
+      const { server } = setup({}, flags);
+      const tools = await server.listTools();
+      expect(tools.at(-1)).toMatchObject({
+        name: "run_write_operation",
+        description: expect.stringContaining("flags.archive"),
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+      });
+      const { problems } = checkInterfaces(flags, { mcp: mcpSurface(flags, tools) });
+      expect(problems.filter((problem) => problem.caller === "mcp")).toEqual([]);
+      expect(await toolNames(setup({ readOnly: true }, flags).server)).not.toContain(
+        "run_write_operation",
+      );
+    });
+
+    it("refuses a write through run_read_operation and runs it through run_write_operation", async () => {
+      const { app, server } = setup({}, flags);
+      const read = await call(server, "run_read_operation", {
+        name: "flags.archive",
+        input: { flag: "checkout" },
+      });
+      expect(read.structuredContent).toMatchObject({ failure: { code: "WHOCALLS_READ_ONLY" } });
+      expect(app.store.flags).toHaveLength(3);
+      const write = await call(server, "run_write_operation", {
+        name: "flags.archive",
+        input: { flag: "checkout" },
+      });
+      expect(write.content[0]?.text).toBe("Archived checkout.");
+      expect(app.store.flags).toHaveLength(1);
+    });
+  });
+});
+
+describe("JSON-RPC errors", () => {
+  it("answers parse errors, batches and invalid requests over fetch", async () => {
+    const { server } = setup();
+    const parse = await post(server, "{not json");
+    expect(parse.status).toBe(400);
+    expect(await parse.json()).toEqual({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32700, message: "Parse error: the body is not JSON." },
+    });
+    const batch = await post(server, [{ jsonrpc: "2.0", id: 1, method: "ping" }]);
+    expect(batch.status).toBe(400);
+    expect(errorOf((await batch.json()) as JsonRpcResponse).code).toBe(-32600);
+    expect(errorOf((await server.handle({ id: 1, method: "ping" }))!).code).toBe(-32600);
+    expect(errorOf((await server.handle({ jsonrpc: "2.0", id: null, method: "ping" }))!).code).toBe(
+      -32600,
+    );
+  });
+
+  it("answers unknown methods and bad params", async () => {
+    const { server } = setup();
+    expect(errorOf(await rpc(server, "resources/list"))).toEqual({
+      code: -32601,
+      message: "Method not found: resources/list",
+    });
+    expect(errorOf(await rpc(server, "tools/call", {})).code).toBe(-32602);
+    expect(
+      errorOf(await rpc(server, "tools/call", { name: "find_flags", arguments: [] })).code,
+    ).toBe(-32602);
+    expect(errorOf(await rpc(server, "initialize", {})).code).toBe(-32602);
+    expect(
+      errorOf((await server.handle({ jsonrpc: "2.0", id: 1, method: "ping", params: 3 }))!).code,
+    ).toBe(-32602);
+  });
+
+  it("applies the 2026-07-28 HTTP rules: headers, versions, capabilities and status codes", async () => {
+    const { server } = setup();
+    const body = (method: string, meta: Record<string, unknown>) => ({
+      jsonrpc: "2.0",
+      id: 1,
+      method,
+      params: { name: "find_flags", _meta: meta },
+    });
+    const meta = { [VERSION_KEY]: MODERN, [CAPABILITIES_KEY]: {} };
+
+    const noMethod = await post(server, body("tools/list", meta), {
+      "mcp-protocol-version": MODERN,
+    });
+    expect(noMethod.status).toBe(400);
+    expect(errorOf((await noMethod.json()) as JsonRpcResponse).code).toBe(-32020);
+    const wrongName = await post(server, body("tools/call", meta), {
+      "mcp-protocol-version": MODERN,
+      "mcp-method": "tools/call",
+      "mcp-name": "set_flag",
+    });
+    expect(errorOf((await wrongName.json()) as JsonRpcResponse)).toEqual({
+      code: -32020,
+      message:
+        "Header mismatch: Mcp-Name header value 'set_flag' does not match body value 'find_flags'",
+    });
+
+    const old = await post(server, body("tools/list", { ...meta, [VERSION_KEY]: "1900-01-01" }), {
+      "mcp-protocol-version": "1900-01-01",
+    });
+    expect(old.status).toBe(400);
+    expect(errorOf((await old.json()) as JsonRpcResponse)).toEqual({
+      code: -32022,
+      message: "Unsupported protocol version",
+      data: { supported: [MODERN, "2025-11-25", "2025-06-18"], requested: "1900-01-01" },
+    });
+    const legacyHeader = await post(
+      server,
+      { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      { "mcp-protocol-version": "2024-11-05" },
+    );
+    expect(legacyHeader.status).toBe(400);
+
+    const noCapabilities = await post(server, body("tools/list", { [VERSION_KEY]: MODERN }), {
+      "mcp-protocol-version": MODERN,
+      "mcp-method": "tools/list",
+    });
+    expect(noCapabilities.status).toBe(400);
+    expect(errorOf((await noCapabilities.json()) as JsonRpcResponse).code).toBe(-32602);
+
+    for (const method of ["ping", "initialize"]) {
+      const { status, body: response } = await modern(server, method);
+      expect(status).toBe(404);
+      expect(errorOf(response).code).toBe(-32601);
+    }
+  });
+});
+
+describe("stdio", () => {
+  function streams(chunks: string[]) {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    let written = "";
+    const input = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+        controller.close();
+      },
+    });
+    const output = new WritableStream<Uint8Array>({
+      write(chunk) {
+        written += decoder.decode(chunk, { stream: true });
+      },
+    });
+    const responses = () => {
+      expect(written.endsWith("\n")).toBe(true);
+      return written
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line) as JsonRpcResponse)
+        .sort((a, b) => String(a.id ?? "").localeCompare(String(b.id ?? "")));
+    };
+    return { io: { input, output }, responses };
+  }
+
+  const line = (message: unknown) => `${JSON.stringify(message)}\n`;
+
+  it("reads newline-delimited messages split across chunks and answers each on one line", async () => {
+    const { server } = setup();
+    const initialize = line({
+      jsonrpc: "2.0",
+      id: "a",
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {} },
+    });
+    const list = line({ jsonrpc: "2.0", id: "b", method: "tools/list" });
+    const { io, responses } = streams([
+      initialize +
+        line({ jsonrpc: "2.0", method: "notifications/initialized" }) +
+        list.slice(0, 10),
+      `${list.slice(10)}\n{oops\n`,
+      JSON.stringify({ jsonrpc: "2.0", id: "c", method: "ping" }),
+    ]);
+    await server.stdio(io);
+    const [parse, a, b, c] = responses();
+    expect(parse).toEqual({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32700, message: "Parse error: the line is not JSON." },
+    });
+    expect(resultOf(a!).protocolVersion).toBe("2025-06-18");
+    expect((resultOf(b!).tools as unknown[]).length).toBe(5);
+    expect(c).toEqual({ jsonrpc: "2.0", id: "c", result: {} });
+  });
+
+  it("asks a 2025-11-25 client that declared URL elicitation with -32042", async () => {
+    const { app, server } = setup();
+    const { io, responses } = streams([
+      line({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-11-25", capabilities: { elicitation: { url: {} } } },
+      }) +
+        line({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "set_flag", arguments: production },
+        }),
+    ]);
+    await server.stdio(io);
+    const error = errorOf(responses()[1]!);
+    expect(error).toMatchObject({
+      code: -32042,
+      data: {
+        elicitations: [
+          {
+            mode: "url",
+            elicitationId: expect.any(String),
+            url: expect.stringMatching(/^https:\/\/flags\.example\/approve/),
+          },
+        ],
+      },
+    });
+    expect(app.store.flags[1]?.state).toBe("on");
+  });
+
+  it("falls back to the tool error for a 2025-06-18 client, which has no URL elicitation", async () => {
+    const { server } = setup();
+    const { io, responses } = streams([
+      line({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: { elicitation: { url: {} } } },
+      }) +
+        line({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "set_flag", arguments: production },
+        }),
+    ]);
+    await server.stdio(io);
+    expect(resultOf(responses()[1]!)).toMatchObject({ isError: true });
+  });
+});

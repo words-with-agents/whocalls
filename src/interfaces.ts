@@ -1,5 +1,5 @@
 // What each interface serves, in the shapes the adapters produce and the check reads.
-import type { Kind } from "./operation.ts";
+import type { Kind, Operation } from "./operation.ts";
 
 /** Tools the MCP server adds when a listed operation is `catalog: true`. */
 export const CATALOG_TOOLS = {
@@ -15,6 +15,19 @@ export interface McpToolAnnotations {
   destructiveHint?: boolean;
   idempotentHint?: boolean;
   openWorldHint?: boolean;
+}
+
+/** The hints a tool for `op` serves: what the MCP server sends and what the check expects. */
+export function toolHints(
+  op: Pick<Operation, "kind" | "idempotent">,
+): Pick<McpToolAnnotations, "readOnlyHint" | "destructiveHint" | "idempotentHint"> {
+  // The specification gives destructive and idempotent hints meaning only when readOnlyHint is false.
+  if (op.kind === "read") return { readOnlyHint: true };
+  return {
+    readOnlyHint: false,
+    destructiveHint: op.kind === "destructive",
+    idempotentHint: op.idempotent ?? false,
+  };
 }
 
 /** A tool as `tools/list` returns it. */

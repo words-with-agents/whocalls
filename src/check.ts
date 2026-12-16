@@ -1,5 +1,6 @@
 import {
   CATALOG_TOOLS,
+  toolHints,
   type ClientScan,
   type CliCommand,
   type HttpManifest,
@@ -190,7 +191,7 @@ function toolShape(registry: Registry, tool: McpTool): Problem[] {
     destructiveHint: annotations.destructiveHint ?? true,
     idempotentHint: annotations.idempotentHint ?? false,
   };
-  const expected = hintsFor(op);
+  const expected = toolHints(op);
   const wrong = (Object.keys(expected) as (keyof typeof expected)[]).filter(
     (hint) => actual[hint] !== expected[hint],
   );
@@ -220,18 +221,6 @@ function toolShape(registry: Registry, tool: McpTool): Problem[] {
     });
   }
   return problems;
-}
-
-function hintsFor(
-  op: Operation,
-): Partial<Record<"readOnlyHint" | "destructiveHint" | "idempotentHint", boolean>> {
-  // The specification gives destructive and idempotent hints meaning only when readOnlyHint is false.
-  if (op.kind === "read") return { readOnlyHint: true };
-  return {
-    readOnlyHint: false,
-    destructiveHint: op.kind === "destructive",
-    idempotentHint: op.idempotent ?? false,
-  };
 }
 
 function toolList(entries: SurfaceEntry[], options: CheckOptions): Problem[] {
