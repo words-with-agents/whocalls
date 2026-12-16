@@ -1,1 +1,28 @@
-export {};
+export {
+  defineOperation,
+  OperationDefinitionError,
+  OperationError,
+  unchanged,
+  type CallContext,
+  type Caller,
+  type Failure,
+  type Kind,
+  type McpEntry,
+  type Operation,
+  type OperationDefinition,
+  type Result,
+  type RunContext,
+} from "./operation.ts";
+export {
+  createRegistry,
+  type ApprovalRequest,
+  type CallEvent,
+  type OperationInput,
+  type OperationName,
+  type OperationOutput,
+  type Registry,
+  type RegistryOperation,
+  type RegistryOptions,
+} from "./registry.ts";
+export { formatMatrix } from "./matrix.ts";
+export type { StandardJSONSchemaV1, StandardSchemaV1 } from "./standard-schema.ts";

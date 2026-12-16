@@ -1,0 +1,447 @@
+import {
+  OperationDefinitionError,
+  OperationError,
+  Unchanged,
+  type CallContext,
+  type Caller,
+  type Failure,
+  type Kind,
+  type Operation,
+  type Result,
+  type RunContext,
+} from "./operation.ts";
+
+export interface ApprovalRequest<App = unknown> {
+  operation: string;
+  /** SHA-256, in hex, of the operation name, a line break and the validated input as JSON with sorted keys. */
+  inputHash: string;
+  input: unknown;
+  ctx: CallContext<App>;
+}
+
+export interface CallEvent {
+  caller: Caller;
+  user?: CallContext["user"];
+  actor?: CallContext["actor"];
+  /** The operation whose handler made this call through `ctx.call`. */
+  parent?: string;
+  result: Result;
+}
+
+export interface RegistryOptions<App = unknown> {
+  /** The tool's name: the CLI binary, the MCP server name. */
+  name: string;
+  /** The interfaces this tool serves. An operation must be reachable or excluded on each. */
+  callers: Caller[];
+  /** Runs before every operation's own `allow`. */
+  allow?(ctx: CallContext<App>, operation: Operation<App>): true | { needs: string };
+  approval?: {
+    /** True when a person approved this exact request. The host stores and consumes grants. */
+    check(request: ApprovalRequest<App>): boolean | Promise<boolean>;
+    /** Where a signed-in person approves it. Returned in the failure, and by MCP as URL elicitation. */
+    url?(request: ApprovalRequest<App>): string | Promise<string>;
+  };
+  /** Called after every call, for usage counts and audit (whoacted). Errors here are swallowed. */
+  onCall?(event: CallEvent): void | Promise<void>;
+  docs?(code: string): string | undefined;
+}
+
+export interface Registry<App = unknown, Ops extends readonly Operation[] = readonly Operation[]> {
+  readonly operations: Ops;
+  readonly options: RegistryOptions<App>;
+  call(name: string, input: unknown, ctx: CallContext<App>): Promise<Result>;
+  /** The operations served to `ctx.caller` that `allow` permits without input. */
+  list(ctx: CallContext<App>): Operation<App>[];
+  get(name: string): Ops[number] | undefined;
+}
+
+/** Each operation of a registry type, as a union. */
+export type RegistryOperation<R> = R extends Registry<unknown, infer Ops> ? Ops[number] : never;
+/** The operation names of a registry type. */
+export type OperationName<R> = RegistryOperation<R>["name"];
+/** What a caller sends to the named operation, before validation. */
+export type OperationInput<R, Name extends OperationName<R>> = NonNullable<
+  Extract<RegistryOperation<R>, { name: Name }>["input"]["~standard"]["types"]
+>["input"];
+/** What the named operation returns in `output`. */
+export type OperationOutput<R, Name extends OperationName<R>> = Awaited<
+  ReturnType<Extract<RegistryOperation<R>, { name: Name }>["run"]>
+>;
+
+type AppOf<Ops extends readonly Operation[]> = Ops[number] extends {
+  run(input: never, ctx: RunContext<infer App>): unknown;
+}
+  ? App
+  : never;
+
+export function createRegistry<const Ops extends readonly Operation[]>(
+  operations: Ops,
+  options: RegistryOptions<AppOf<Ops>>,
+): Registry<AppOf<Ops>, Ops> {
+  type App = AppOf<Ops>;
+  assertDefinitions(operations, options);
+  const byName = new Map<string, Operation<App>>(operations.map((op) => [op.name, op]));
+
+  function allowed(ctx: CallContext<App>, op: Operation<App>, input?: unknown) {
+    const verdict = options.allow?.(ctx, op) ?? true;
+    if (verdict !== true) return verdict;
+    return input === undefined ? (op.allow?.(ctx) ?? true) : (op.allow?.(ctx, input) ?? true);
+  }
+
+  async function call(
+    name: string,
+    input: unknown,
+    ctx: CallContext<App>,
+    parent?: string,
+  ): Promise<Result> {
+    const result = await pipeline(name, input, ctx, parent);
+    try {
+      await options.onCall?.({
+        caller: ctx.caller,
+        user: ctx.user,
+        actor: ctx.actor,
+        parent,
+        result,
+      });
+    } catch {
+      // Audit and counters must not change the result the caller gets.
+    }
+    return result;
+  }
+
+  async function pipeline(
+    name: string,
+    input: unknown,
+    ctx: CallContext<App>,
+    parent: string | undefined,
+  ): Promise<Result> {
+    const started = performance.now();
+    const elapsed = () => Math.round(performance.now() - started);
+    const fail = (changed: "no" | "unknown", failure: Failure): Result => {
+      const docs = failure.docs ?? options.docs?.(failure.code);
+      return {
+        ok: false,
+        operation: name,
+        changed,
+        failure: docs ? { ...failure, docs } : failure,
+        durationMs: elapsed(),
+      };
+    };
+
+    const op = byName.get(name);
+    if (!op) {
+      return fail("no", {
+        code: "WHOCALLS_UNKNOWN_OPERATION",
+        why: `${options.name} has no operation named "${name}".`,
+        fix: `Use one of: ${closest(name, [...byName.keys()]).join(", ")}.`,
+      });
+    }
+
+    // A nested call skips the exclusion: `via` and jobs reach operations their caller cannot call directly.
+    const excluded = parent === undefined ? exclusionOf(op, ctx.caller) : undefined;
+    if (excluded) return fail("no", { code: "WHOCALLS_EXCLUDED", why: excluded });
+
+    const validation = await op.input["~standard"].validate(input);
+    if (validation.issues) {
+      const issues = validation.issues.map((issue) => ({
+        path: (issue.path ?? [])
+          .map((segment) => String(typeof segment === "object" ? segment.key : segment))
+          .join("."),
+        message: issue.message,
+      }));
+      return fail("no", {
+        code: "WHOCALLS_INVALID_INPUT",
+        why: `${name} rejected its input: ${issues.map((i) => (i.path ? `${i.path}: ${i.message}` : i.message)).join("; ")}.`,
+        fix: "Correct each field in `issues` and call again.",
+        issues,
+      });
+    }
+    const value = validation.value;
+
+    const writesNothing = op.kind === "read" || op.readOnlyWhen?.(value) === true;
+    if (ctx.readOnly && !writesNothing) {
+      return fail("no", {
+        code: "WHOCALLS_READ_ONLY",
+        why: `${name} is a ${op.kind} operation and this call is read-only.`,
+        fix: "Ask a person to run it from a session that can write.",
+      });
+    }
+
+    const verdict = allowed(ctx, op, value);
+    if (verdict !== true) {
+      return fail("no", {
+        code: "WHOCALLS_NOT_ALLOWED",
+        why: `${ctx.user?.name ?? ctx.user?.id ?? "This caller"} may not run ${name}.`,
+        fix: `It needs ${verdict.needs}.`,
+        needs: verdict.needs,
+      });
+    }
+
+    const needsApproval =
+      op.approval === "person" || (typeof op.approval === "function" && op.approval(value));
+    if (needsApproval && !ctx.confirmedByPerson) {
+      const request: ApprovalRequest<App> = {
+        operation: name,
+        inputHash: await hashInput(name, value),
+        input: value,
+        ctx,
+      };
+      if ((await options.approval?.check(request)) !== true) {
+        const approvalUrl = await options.approval?.url?.(request);
+        return fail("no", {
+          code: "WHOCALLS_APPROVAL_REQUIRED",
+          why: `${name} needs a person's approval for this input.`,
+          fix: approvalUrl
+            ? `Ask a person to approve it at ${approvalUrl}, then call again with the same input.`
+            : "Ask a person to approve it, then call again with the same input.",
+          ...(approvalUrl ? { approvalUrl } : {}),
+        });
+      }
+    }
+
+    const timeout = new AbortController();
+    const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout.signal]) : timeout.signal;
+    const nested = { ...ctx, signal };
+    const runCtx: RunContext<App> = {
+      ...nested,
+      call: async (target: string | Operation<App>, nestedInput: unknown) => {
+        const result = await call(
+          typeof target === "string" ? target : target.name,
+          nestedInput,
+          nested,
+          name,
+        );
+        if (result.ok) return result.output;
+        throw new OperationError(result.failure);
+      },
+    };
+
+    let raw: unknown;
+    try {
+      raw = await withTimeout((async () => op.run(value, runCtx))(), op.timeoutMs, timeout);
+    } catch (error) {
+      const changed = writesNothing ? "no" : "unknown";
+      if (error instanceof TimedOut) {
+        return fail(changed, {
+          code: "WHOCALLS_TIMEOUT",
+          why: `${name} did not finish within its ${op.timeoutMs} ms limit and was stopped after ${elapsed()} ms.`,
+          fix:
+            changed === "unknown"
+              ? "Check what it changed before calling again."
+              : "Call again with a narrower input.",
+        });
+      }
+      if (error instanceof OperationError) {
+        return fail(writesNothing ? "no" : (error.changed ?? "unknown"), error.failure);
+      }
+      return fail(changed, {
+        code: "WHOCALLS_FAILED",
+        why: `${name} failed: ${error instanceof Error ? error.message : String(error)}`,
+        fix:
+          changed === "unknown"
+            ? "Check what it changed before calling again."
+            : "Call again; if it fails the same way, report it.",
+      });
+    }
+
+    const kept = raw instanceof Unchanged ? raw : undefined;
+    const output: unknown = kept ? kept.output : raw;
+    const message = kept?.message ?? op.report?.(output, value);
+    return {
+      ok: true,
+      operation: name,
+      changed: writesNothing || kept ? "no" : "yes",
+      output,
+      ...(message === undefined ? {} : { message }),
+      durationMs: elapsed(),
+    };
+  }
+
+  return {
+    operations,
+    options,
+    call: (name, input, ctx) => call(name, input, ctx),
+    list: (ctx) =>
+      [...byName.values()].filter(
+        (op) =>
+          exclusionOf(op, ctx.caller) === undefined &&
+          !(ctx.readOnly && op.kind !== "read" && !op.readOnlyWhen) &&
+          allowed(ctx, op) === true,
+      ),
+    get: (name) => operations.find((op) => op.name === name),
+  };
+}
+
+/** Why `caller` cannot call `op` directly, or `undefined` when it can. */
+export function exclusionOf(op: Operation<never>, caller: Caller): string | undefined {
+  const reason = op.exclude?.[caller];
+  if (reason !== undefined) return reason;
+  if (caller === "mcp" && op.mcp && "via" in op.mcp) {
+    return `${op.name} is not an MCP tool: it runs inside ${op.mcp.via}, so call that instead.`;
+  }
+  return undefined;
+}
+
+/** The CLI command words of an operation. */
+export function commandOf(op: Operation<never>): string[] {
+  return op.cli?.command ?? op.name.split(".");
+}
+
+class TimedOut {}
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number | undefined,
+  controller: AbortController,
+): Promise<T> {
+  if (ms === undefined) return promise;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      // Reject before aborting, so a handler that throws on abort does not win the race.
+      reject(new TimedOut());
+      controller.abort(new DOMException(`Timed out after ${ms} ms`, "TimeoutError"));
+    }, ms);
+  });
+  return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
+}
+
+async function hashInput(operation: string, input: unknown): Promise<string> {
+  const text = `${operation}\n${JSON.stringify(input, sortKeys)}`;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function sortKeys(_key: string, value: unknown): unknown {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
+
+function closest(name: string, names: string[]): string[] {
+  return names
+    .map((candidate) => ({ candidate, distance: distance(name, candidate) }))
+    .sort((a, b) => a.distance - b.distance)
+    .slice(0, 3)
+    .map(({ candidate }) => candidate);
+}
+
+function distance(a: string, b: string): number {
+  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j++) {
+      current[j] = Math.min(
+        (previous[j] ?? 0) + 1,
+        (current[j - 1] ?? 0) + 1,
+        (previous[j - 1] ?? 0) + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+    }
+    previous = current;
+  }
+  return previous[b.length] ?? 0;
+}
+
+const NAME = /^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+$/;
+const SNAKE_CASE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
+const STRENGTH: Record<Kind, number> = { read: 0, write: 1, destructive: 2 };
+/** Tools the MCP server adds when an operation is `catalog: true`. */
+export const CATALOG_TOOLS: readonly string[] = [
+  "search_operations",
+  "describe_operation",
+  "run_read_operation",
+  "run_write_operation",
+];
+
+function assertDefinitions(
+  operations: readonly Operation<never>[],
+  options: RegistryOptions<never>,
+): void {
+  const served = new Set(options.callers);
+  const names = new Map<string, Operation<never>>();
+  const tools = new Map<string, string>();
+  const commands = new Map<string, string>();
+
+  for (const op of operations) {
+    const fail = (message: string): never => {
+      throw new OperationDefinitionError(op.name, message);
+    };
+    if (!NAME.test(op.name)) {
+      fail(
+        'a name is lowercase segments of letters and digits joined by dots, at least two, such as "flags.set".',
+      );
+    }
+    if (names.has(op.name)) fail("two operations have this name.");
+    names.set(op.name, op);
+    if (!op.description.trim()) {
+      fail("description is empty: say when to use it, its side effects and when it declines.");
+    }
+    if (op.kind !== "read" && !op.report) {
+      fail(`a ${op.kind} operation needs a report that says in one sentence what happened.`);
+    }
+    if (!isStandardSchema(op.input)) {
+      fail(
+        "the input schema needs `~standard.validate` and `~standard.jsonSchema`: a Standard Schema that also implements Standard JSON Schema.",
+      );
+    }
+    for (const [caller, reason] of Object.entries(op.exclude ?? {})) {
+      if (!served.has(caller))
+        fail(`exclude names "${caller}", a caller the registry does not serve.`);
+      if (!reason?.trim())
+        fail(`exclude.${caller} needs a reason: why, and where to do it instead.`);
+    }
+    if (op.approval && !options.approval) {
+      fail("approval needs the registry's `approval.check` to confirm grants.");
+    }
+    if (served.has("mcp")) {
+      const excluded = op.exclude?.mcp !== undefined;
+      if (!op.mcp && !excluded) {
+        fail(
+          "the registry serves MCP, so set `mcp: { tool, title }`, `{ via }`, `{ catalog: true }` or `exclude.mcp`.",
+        );
+      }
+      if (op.mcp && excluded) fail("it has both an `mcp` entry and `exclude.mcp`; keep one.");
+      if (op.mcp && "tool" in op.mcp) {
+        const tool = op.mcp.tool;
+        if (!SNAKE_CASE.test(tool))
+          fail(`mcp.tool "${tool}" is not snake case, such as "set_flag".`);
+        if (CATALOG_TOOLS.includes(tool)) fail(`mcp.tool "${tool}" is a catalog tool name.`);
+        const owner = tools.get(tool);
+        if (owner) fail(`mcp.tool "${tool}" is already the tool of ${owner}.`);
+        tools.set(tool, op.name);
+      }
+    }
+    if (served.has("cli") && op.exclude?.cli === undefined) {
+      const command = commandOf(op).join(" ");
+      const owner = commands.get(command);
+      if (owner) fail(`the CLI command "${command}" is already the command of ${owner}.`);
+      commands.set(command, op.name);
+    }
+  }
+
+  if (!served.has("mcp")) return;
+  for (const op of operations) {
+    if (!op.mcp || !("via" in op.mcp)) continue;
+    const via = op.mcp.via;
+    const target = names.get(via);
+    const fail = (message: string) => {
+      throw new OperationDefinitionError(op.name, message);
+    };
+    if (!target) fail(`mcp.via names "${via}", which is not an operation of this registry.`);
+    else if (!target.mcp || !("tool" in target.mcp)) {
+      fail(`mcp.via names ${via}, which is not an MCP tool.`);
+    } else if (STRENGTH[target.kind] < STRENGTH[op.kind]) {
+      fail(
+        `mcp.via names ${via}, a ${target.kind} operation, which cannot cover a ${op.kind} one.`,
+      );
+    }
+  }
+}
+
+function isStandardSchema(schema: unknown): boolean {
+  const standard = (
+    schema as { "~standard"?: { validate?: unknown; jsonSchema?: { input?: unknown } } } | undefined
+  )?.["~standard"];
+  return (
+    typeof standard?.validate === "function" && typeof standard.jsonSchema?.input === "function"
+  );
+}

@@ -44,15 +44,16 @@ This file is the contract. Code, tests and README follow it. A change to behavio
 type Kind = "read" | "write" | "destructive";
 type Caller = "cli" | "mcp" | "http" | "ui" | (string & {});
 
-interface OperationDefinition<App, Input, Output> {
-  /** Lowercase segments joined by dots: `flags.set`, `teams.members.invite`. At least two segments. */
+/** `Input` is what the handler gets after validation, `Accepts` what a caller sends, which differs when the schema has defaults. */
+interface OperationDefinition<App, Input, Output, Accepts = Input> {
+  /** Lowercase segments of letters and digits, each starting with a letter, joined by dots: `flags.set`, `teams.members.invite`. At least two segments. */
   name: string;
   kind: Kind;
   /** One line for lists: CLI command tables, the MCP catalog search. Defaults to the first sentence of `description`. */
   summary?: string;
   /** When to use it, its side effects and when it declines. CLI `--help` and the MCP tool description. */
   description: string;
-  input: StandardSchemaV1<unknown, Input> & StandardJSONSchemaV1<unknown, Input>;
+  input: StandardSchemaV1<Accepts, Input> & StandardJSONSchemaV1<Accepts, Input>;
   run(input: Input, ctx: RunContext<App>): Output | Promise<Output>;
   /** One sentence on what happened, for people and models. Required for write and destructive. */
   report?(output: Output, input: Input): string;
@@ -70,7 +71,10 @@ interface OperationDefinition<App, Input, Output> {
   exclude?: Partial<Record<Caller, string>>;
 }
 
-function defineOperation<App = unknown>(): <Input, Output>(definition: OperationDefinition<App, Input, Output>) => Operation<App, Input, Output>;
+/** An `Operation` is its definition with `summary` filled in and `name` kept as a literal type. */
+function defineOperation<App = unknown>(): <const Name extends string, Input, Output, Accepts = Input>(
+  definition: OperationDefinition<App, Input, Output, Accepts> & { name: Name },
+) => Operation<App, Input, Output, Name, Accepts>;
 
 interface RegistryOptions<App> {
   /** The tool's name: the CLI binary, the MCP server name. */
@@ -90,18 +94,37 @@ interface RegistryOptions<App> {
   docs?(code: string): string | undefined;
 }
 
-function createRegistry<App, const Ops extends readonly Operation<App>[]>(operations: Ops, options: RegistryOptions<App>): Registry<App, Ops>;
+/** `App` is inferred from the operations, so `allow` and `approval` see the host's context type. */
+function createRegistry<const Ops extends readonly Operation[]>(operations: Ops, options: RegistryOptions<AppOf<Ops>>): Registry<AppOf<Ops>, Ops>;
+
+interface CallEvent {
+  caller: Caller;
+  user?: CallContext["user"];
+  actor?: CallContext["actor"];
+  /** The operation whose handler made this call through `ctx.call`. */
+  parent?: string;
+  result: Result;
+}
+
+// What the typed client reads from `typeof registry`.
+type OperationName<R>;                // "flags.find" | "flags.set" | ...
+type OperationInput<R, Name>;         // what a caller sends, before validation
+type OperationOutput<R, Name>;        // the handler's output
 ```
+
+`onCall` is awaited, so an audit write lands before the caller gets its result, and it receives nested calls too, with `parent` set.
 
 `createRegistry` throws an `OperationDefinitionError` naming the operation when:
 
 - a name is malformed or duplicated, or two operations claim one MCP tool name or one CLI command;
 - `description` is empty, or a write or destructive operation has no `report`;
 - an operation has neither an `mcp` entry nor `exclude.mcp` while `callers` includes `"mcp"`, or has both;
-- `mcp.tool` is not snake case, `mcp.via` names a missing operation, an operation that is not a `tool`, or one whose kind is weaker than the covered operation (`read` < `write` < `destructive`);
+- `mcp.tool` is not snake case or is one of the four catalog tool names, `mcp.via` names a missing operation, an operation that is not a `tool`, or one whose kind is weaker than the covered operation (`read` < `write` < `destructive`);
 - an `exclude` reason is empty, or names a caller the registry does not serve;
 - an operation has `approval` and the registry has no `approval.check`;
 - an input schema lacks `~standard.validate` or `~standard.jsonSchema`.
+
+The MCP rules apply only when `callers` includes `"mcp"`, and the CLI command clash only among operations served to `"cli"`, so one operation list can feed registries that serve different callers.
 
 ### Calling
 
@@ -122,24 +145,27 @@ interface CallContext<App> {
 interface RunContext<App> extends CallContext<App> {
   signal: AbortSignal;
   /** Runs another operation through the same pipeline and context, and returns its output or throws its failure. */
-  call<Name>(name: Name, input: InputOf<Name>): Promise<OutputOf<Name>>;
+  call<Output, Accepts>(operation: Operation<App, unknown, Output, string, Accepts>, input: Accepts): Promise<Output>;
+  call(name: string, input: unknown): Promise<unknown>;
 }
 
 registry.call(name: string, input: unknown, ctx: CallContext<App>): Promise<Result>;
-registry.list(ctx: CallContext<App>): Operation<App>[]; // served to ctx.caller and allowed
+registry.list(ctx: CallContext<App>): Operation<App>[]; // served to ctx.caller, allowed, and under readOnly only reads and operations with readOnlyWhen
 registry.get(name: string): Operation<App> | undefined;
 registry.operations: readonly Operation<App>[];
 registry.options: RegistryOptions<App>;
 ```
 
+Operations are defined before the registry, so `ctx.call` is typed when it gets the operation itself and untyped when it gets a name. It throws an `OperationError` carrying the nested failure without `changed`, so a write handler that lets it through reports `unknown`.
+
 The pipeline, in order. The first failing step returns its failure.
 
 1. Find the operation: `WHOCALLS_UNKNOWN_OPERATION`. The fix lists the closest names.
-2. Excluded for `ctx.caller`: `WHOCALLS_EXCLUDED`, with the reason as `why`. A nested `ctx.call` skips this step, because `via` and jobs reach operations their caller cannot call directly.
+2. Excluded for `ctx.caller`: `WHOCALLS_EXCLUDED`, with the reason as `why`. An `mcp: { via }` operation counts as excluded for `"mcp"`, with a reason that names its `via`. A nested `ctx.call` skips this step, because `via` and jobs reach operations their caller cannot call directly.
 3. Validate the input: `WHOCALLS_INVALID_INPUT`, with every issue and its path.
 4. Read-only: `WHOCALLS_READ_ONLY`.
 5. `allow` of the registry, then of the operation: `WHOCALLS_NOT_ALLOWED`, with `needs`.
-6. Approval, when `approval` is `"person"` or its predicate returns true, unless `ctx.confirmedByPerson`: `approval.check({ operation, inputHash, input, ctx })`. False gives `WHOCALLS_APPROVAL_REQUIRED` with `approvalUrl` when `approval.url` exists. `inputHash` is the SHA-256, in hex, of the operation name and the validated input as JSON with sorted keys.
+6. Approval, when `approval` is `"person"` or its predicate returns true, unless `ctx.confirmedByPerson`: `approval.check({ operation, inputHash, input, ctx })`. False gives `WHOCALLS_APPROVAL_REQUIRED` with `approvalUrl` when `approval.url` exists. `inputHash` is the SHA-256, in hex, of the operation name, a line break, and the validated input as `JSON.stringify` with every object's keys sorted.
 7. Run, with `ctx.signal` joined with the timeout. A timeout gives `WHOCALLS_TIMEOUT` with the elapsed time and the limit. Any other throw gives `WHOCALLS_FAILED`, or the thrown `OperationError`'s own code, why and fix.
 8. Report: `report(output, input)` becomes `message`.
 
@@ -159,9 +185,9 @@ interface Failure {
 }
 ```
 
-`changed` for a success is `"no"` for a read, a `readOnlyWhen` call, or a handler that returned `unchanged(output, message)`, and `"yes"` otherwise. For a failure it is `"no"` when the handler never started or the kind is `read`, and `"unknown"` when a write or destructive handler threw or timed out, unless it threw `new OperationError({ ..., changed: "no" })`.
+`changed` for a success is `"no"` for a read, a `readOnlyWhen` call, or a handler that returned `unchanged(output, message)`, and `"yes"` otherwise. For a failure it is `"no"` when the handler never started, the kind is `read` or `readOnlyWhen` was true, and `"unknown"` when a write or destructive handler threw or timed out, unless it threw `new OperationError({ ..., changed: "no" })`.
 
-`formatMatrix(registry)` returns the operation by caller table as text: one row per operation, one column per caller, each cell the tool or command name, `via <name>`, `catalog` or `excluded`.
+`formatMatrix(registry)` returns the operation by caller table as a Markdown table padded to line up in a terminal: one row per operation, one column per caller, each cell the tool or command name, `via <name>`, `catalog` or `excluded`. HTTP, UI and other callers reach an operation by its name, so their cells show it.
 
 ## MCP
 

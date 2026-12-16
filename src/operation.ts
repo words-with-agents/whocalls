@@ -1,0 +1,164 @@
+import type { StandardJSONSchemaV1, StandardSchemaV1 } from "./standard-schema.ts";
+
+export type Kind = "read" | "write" | "destructive";
+export type Caller = "cli" | "mcp" | "http" | "ui" | (string & {});
+
+export interface CallContext<App = unknown> {
+  caller: Caller;
+  app: App;
+  /** The person responsible. */
+  user?: { id: string; name?: string };
+  /** The agent or program acting for them. */
+  actor?: { id: string; kind: "agent" | "program"; name?: string };
+  readOnly?: boolean;
+  signal?: AbortSignal;
+  /** Set only by an adapter that asked a person directly, such as the CLI prompt in a terminal. */
+  confirmedByPerson?: boolean;
+}
+
+export interface RunContext<App = unknown> extends CallContext<App> {
+  signal: AbortSignal;
+  /** Runs another operation through the same pipeline and context, and returns its output or throws its failure as an `OperationError`. */
+  call<Output, Accepts>(
+    operation: Operation<App, unknown, Output, string, Accepts>,
+    input: Accepts,
+  ): Promise<Output>;
+  call(name: string, input: unknown): Promise<unknown>;
+}
+
+export interface Failure {
+  /** `WHOCALLS_*` or the handler's own. */
+  code: string;
+  why: string;
+  fix?: string;
+  docs?: string;
+  needs?: string;
+  approvalUrl?: string;
+  issues?: { path: string; message: string }[];
+}
+
+export type Result<Output = unknown> =
+  | {
+      ok: true;
+      operation: string;
+      changed: "yes" | "no";
+      output: Output;
+      message?: string;
+      durationMs: number;
+    }
+  | {
+      ok: false;
+      operation: string;
+      changed: "no" | "unknown";
+      failure: Failure;
+      durationMs: number;
+    };
+
+export type McpEntry = { tool: string; title: string } | { via: string } | { catalog: true };
+
+// A method signature keeps the parameter bivariant, so an operation with a typed input still
+// fits `Operation<App>` in a registry's list.
+type InputPredicate<Input> = { check(input: Input): boolean }["check"];
+
+export interface OperationDefinition<App, Input, Output, Accepts = Input> {
+  /** Lowercase segments joined by dots: `flags.set`, `teams.members.invite`. At least two segments. */
+  name: string;
+  kind: Kind;
+  /** One line for lists: CLI command tables, the MCP catalog search. Defaults to the first sentence of `description`. */
+  summary?: string;
+  /** When to use it, its side effects and when it declines. CLI `--help` and the MCP tool description. */
+  description: string;
+  input: StandardSchemaV1<Accepts, Input> & StandardJSONSchemaV1<Accepts, Input>;
+  run(input: Input, ctx: RunContext<App>): Output | Promise<Output>;
+  /** One sentence on what happened, for people and models. Required for write and destructive. */
+  report?(output: Output, input: Input): string;
+  /** Called with no input to list, with the input to call. Return `true`, or what the caller lacks. */
+  allow?(ctx: CallContext<App>, input?: Input): true | { needs: string };
+  /** `"person"`, or a predicate on the input, for operations a person must approve outside the model. */
+  approval?: "person" | InputPredicate<Input>;
+  /** A call with this input writes nothing, such as a dry run. */
+  readOnlyWhen?(input: Input): boolean;
+  idempotent?: boolean;
+  timeoutMs?: number;
+  mcp?: McpEntry;
+  cli?: { command?: string[]; positional?: string[] };
+  /** Reason per caller that does not get this operation. */
+  exclude?: Partial<Record<Caller, string>>;
+}
+
+/**
+ * A defined operation. `Input` is what the handler receives after validation, `Accepts` what a
+ * caller sends before it, which differs when the schema has defaults or transforms.
+ */
+export interface Operation<
+  App = unknown,
+  Input = unknown,
+  Output = unknown,
+  Name extends string = string,
+  Accepts = unknown,
+> extends OperationDefinition<App, Input, Output, Accepts> {
+  name: Name;
+  summary: string;
+}
+
+export function defineOperation<App = unknown>(): <
+  const Name extends string,
+  Input,
+  Output,
+  Accepts = Input,
+>(
+  definition: OperationDefinition<App, Input, Output, Accepts> & { name: Name },
+) => Operation<App, Input, Output, Name, Accepts> {
+  return (definition) => ({
+    ...definition,
+    summary: definition.summary ?? firstSentence(definition.description),
+  });
+}
+
+function firstSentence(text: string): string {
+  return (/^[\s\S]*?[.!?](?=\s|$)/.exec(text)?.[0] ?? text).trim();
+}
+
+/** Thrown by a handler to fail with its own code. `changed: "no"` says a write handler changed nothing before it threw. */
+export class OperationError extends Error {
+  readonly failure: Failure;
+  readonly changed: "no" | undefined;
+
+  constructor(init: Failure & { changed?: "no" }) {
+    super(init.why);
+    this.name = "OperationError";
+    const { changed, ...failure } = init;
+    this.failure = failure;
+    this.changed = changed;
+  }
+}
+
+/** Thrown by `createRegistry` when a definition breaks a rule of the design. */
+export class OperationDefinitionError extends Error {
+  readonly operation: string | undefined;
+
+  constructor(operation: string | undefined, message: string) {
+    super(operation ? `${operation}: ${message}` : message);
+    this.name = "OperationDefinitionError";
+    this.operation = operation;
+  }
+}
+
+export class Unchanged<Output> {
+  readonly output: Output;
+  readonly message: string | undefined;
+
+  constructor(output: Output, message: string | undefined) {
+    this.output = output;
+    this.message = message;
+  }
+}
+
+/**
+ * Returned by a write handler that found nothing to do: the call reports `changed: "no"`, and
+ * `message`, when given, replaces the `report` sentence.
+ */
+export function unchanged<Output>(output: Output, message?: string): Output {
+  // Typed as the output so the handler's return type stays its output; the registry unwraps it.
+  return new Unchanged(output, message) as Output;
+}
