@@ -1,0 +1,7 @@
+{
+  // Tests export values whose types only inference can write, such as the example registry,
+  // so isolatedDeclarations stays on for src alone.
+  "extends": "../tsconfig.json",
+  "compilerOptions": { "isolatedDeclarations": false, "declaration": false },
+  "include": [".", "../src"]
+}

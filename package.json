@@ -66,7 +66,7 @@
     "build": "tsdown",
     "lint": "vp lint",
     "fmt": "vp fmt",
-    "typecheck": "tsrs --noEmit",
+    "typecheck": "tsrs --noEmit && tsrs --noEmit -p test",
     "test": "vp test",
     "check": "vp check && pnpm typecheck",
     "ready": "vp fmt && pnpm build && pnpm check && pnpm knip && pnpm test",
@@ -78,6 +78,7 @@
   },
   "devDependencies": {
     "@types/node": "catalog:",
+    "@valibot/to-json-schema": "catalog:",
     "is-mcp-ok": "catalog:",
     "knip": "catalog:",
     "publint": "catalog:",

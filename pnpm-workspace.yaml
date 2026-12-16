@@ -5,6 +5,7 @@ catalogMode: prefer
 
 catalog:
   "@types/node": ^26.6.6
+  "@valibot/to-json-schema": ^1.8.1
   is-mcp-ok: ^0.3.2
   knip: ^6.50.0
   publint: ^0.3.25
