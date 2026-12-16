@@ -14,17 +14,18 @@ whocalls keeps one list of operations and serves it to a CLI, an MCP server, an 
 
 ## Easy to break
 
-- A new subpath export needs three edits: `exports` in `package.json`, `subpaths` in `tsdown.config.ts`, and a test in `test/dist.test.ts`, which needs `pnpm build` first.
+- A new subpath export needs four edits: `exports` in `package.json`, `subpaths` in `tsdown.config.ts`, `entry` in `knip.jsonc`, and a test in `test/dist.test.ts`, which needs `pnpm build` first.
+- `isolatedDeclarations` covers `src` only. `test/tsconfig.json` turns it off, because the example exports a registry whose type only inference can write.
 - `test/example/` is the feature flag example that every adapter test and the README share. A change there changes several tests.
 
 ## Quick checks
 
-| Change | Command |
-| --- | --- |
-| One module | `pnpm test run test/<module>.test.ts` |
-| Lint and format changed files | `vp check --fix <files>` |
-| Lint, format and types | `pnpm check` |
-| Everything before a PR | `pnpm ready` |
+| Change                        | Command                               |
+| ----------------------------- | ------------------------------------- |
+| One module                    | `pnpm test run test/<module>.test.ts` |
+| Lint and format changed files | `vp check --fix <files>`              |
+| Lint, format and types        | `pnpm check`                          |
+| Everything before a PR        | `pnpm ready`                          |
 
 On Maxi's machines, run installs, builds and test suites through `fj <cmd>`, and one test file or a lint through `fj --light <cmd>`.
 

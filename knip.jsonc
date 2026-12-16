@@ -1,7 +1,9 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  // The package entries come from tsdown.config.ts. Added here: the tests.
-  // A `!` marks what `knip --production` uses.
-  "entry": ["test/**/*.test.ts"],
+  // knip does not map the dist paths in package.json `exports` back to src, so the subpath
+  // entries are listed here, next to the tests. A `!` marks what `knip --production` uses.
+  "entry": ["src/{index,mcp,http,client,cli,check,vite,bin}.ts!", "test/**/*.test.ts"],
   "project": ["src/**/*.ts!", "test/**/*.ts"],
+  // src/cli.ts is a stub until the CLI lands; it is readerly's only user.
+  "ignoreDependencies": ["readerly"],
 }
