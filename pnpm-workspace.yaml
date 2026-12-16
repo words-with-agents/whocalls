@@ -1,0 +1,24 @@
+packages:
+  - .
+
+catalogMode: prefer
+
+catalog:
+  "@types/node": ^26.6.6
+  is-mcp-ok: ^0.3.2
+  knip: ^6.50.0
+  publint: ^0.3.25
+  readerly: ^0.2.1
+  tsdown: ^0.23.7
+  tsrs: 0.20.1-ts7.1.0-beta
+  typescript: ^7.0.2
+  valibot: ^1.6.0
+  vite-plus: ^1.4.0
+
+minimumReleaseAgeExclude:
+  # Words With Agents publishes these; whocalls follows their newest release.
+  - readerly
+  - is-mcp-ok
+
+allowBuilds:
+  esbuild: false

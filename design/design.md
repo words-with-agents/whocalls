@@ -1,0 +1,265 @@
+# whocalls design
+
+whocalls keeps the list of what a tool can do, serves each operation to its callers through the interface that fits them, and fails the build when an interface is left out without a written reason.
+
+This file is the contract. Code, tests and README follow it. A change to behaviour described here changes this file in the same commit.
+
+## Rules the library enforces
+
+1. **One list.** Every capability is an operation in a registry. CLI, MCP, HTTP and the typed client are adapters over `registry.call`. No adapter runs a handler any other way.
+2. **Operations are jobs.** An operation is something a person would name (`flags.set`, `keys.create`). A step nobody asks for alone is a function inside a handler, or an operation that says `mcp: { via }`.
+3. **MCP tools are declared, never derived.** There is no option that turns every operation into a tool. For each operation the registry serves over MCP, the definition says exactly one of: `mcp: { tool, title }`, `mcp: { via }`, `mcp: { catalog: true }`, or `exclude: { mcp: reason }`.
+4. **CLI and HTTP are one command and one route per operation**, unless excluded with a reason.
+5. **Exclusions carry a reason.** `exclude: { <caller>: "<why, and where to do it instead>" }`. An empty reason throws at definition. Calling an excluded operation through that caller returns the reason.
+6. **A model cannot approve its own call.** Approval never travels in the operation input. An operation with `approval` runs only when the host's `approval.check` confirms a grant bound to the operation name, the hash of the validated input and the actor.
+7. **One boundary.** `allow` runs when an adapter lists operations and again on every call, including calls to operations the list hid.
+8. **Results say what changed.** Every call returns `changed: "yes" | "no" | "unknown"`. A handler of a `write` or `destructive` operation that throws after it started reports `unknown`, never "nothing changed". Write and destructive operations need a `report`.
+9. **Read-only mode is one filter.** A call with `readOnly: true` refuses every operation whose kind is not `read`, unless `readOnlyWhen(input)` is true.
+10. **The check reads served interfaces.** `checkInterfaces` compares the registry with what each interface serves, in both directions.
+
+## Dependencies
+
+- Runtime: `readerly`, used only by `whocalls/cli`. Nothing else.
+- Input schemas: any [Standard Schema](https://standardschema.dev) that also implements Standard JSON Schema (valibot, zod, arktype). The two interfaces are copied into `src/standard-schema.ts` as types, as the spec allows, so there is no dependency.
+- MCP: implemented here over JSON-RPC 2.0. No SDK.
+- Failures follow the shape of a [nostics](https://github.com/vercel-labs/nostics) diagnostic (`code`, `why`, `fix`, `docs`) by shape, with no dependency, so `readerly/nostics` formats them.
+- Web platform only in the core, `mcp`, `http` and `client` (`Request`, `Response`, `crypto.subtle`, `AbortSignal`), so they run on Node, Workers and the browser. `cli`, `bin` and `vite` use Node.
+
+## Modules
+
+| Subpath | File | What it holds |
+| --- | --- | --- |
+| `whocalls` | `src/index.ts` | `defineOperation`, `createRegistry`, result and failure types, `unchanged`, `OperationError`, `formatMatrix` |
+| `whocalls/mcp` | `src/mcp.ts` | `createMcpServer` |
+| `whocalls/http` | `src/http.ts` | `createHttpHandler` |
+| `whocalls/client` | `src/client.ts` | `createClient` |
+| `whocalls/cli` | `src/cli.ts` | `createCli` |
+| `whocalls/check` | `src/check.ts` | `checkInterfaces`, `checkBoundary`, the surface helpers |
+| `whocalls/vite` | `src/vite.ts` | `scanClientCalls`, `whocallsUi` Vite plugin |
+| bin `whocalls` | `src/bin.ts` | prints the operation by caller matrix of a registry module |
+
+## Core
+
+```ts
+type Kind = "read" | "write" | "destructive";
+type Caller = "cli" | "mcp" | "http" | "ui" | (string & {});
+
+interface OperationDefinition<App, Input, Output> {
+  /** Lowercase segments joined by dots: `flags.set`, `teams.members.invite`. At least two segments. */
+  name: string;
+  kind: Kind;
+  /** One line for lists: CLI command tables, the MCP catalog search. Defaults to the first sentence of `description`. */
+  summary?: string;
+  /** When to use it, its side effects and when it declines. CLI `--help` and the MCP tool description. */
+  description: string;
+  input: StandardSchemaV1<unknown, Input> & StandardJSONSchemaV1<unknown, Input>;
+  run(input: Input, ctx: RunContext<App>): Output | Promise<Output>;
+  /** One sentence on what happened, for people and models. Required for write and destructive. */
+  report?(output: Output, input: Input): string;
+  /** Called with no input to list, with the input to call. Return `true`, or what the caller lacks. */
+  allow?(ctx: CallContext<App>, input?: Input): true | { needs: string };
+  /** `"person"`, or a predicate on the input, for operations a person must approve outside the model. */
+  approval?: "person" | ((input: Input) => boolean);
+  /** A call with this input writes nothing, such as a dry run. */
+  readOnlyWhen?(input: Input): boolean;
+  idempotent?: boolean;
+  timeoutMs?: number;
+  mcp?: { tool: string; title: string } | { via: string } | { catalog: true };
+  cli?: { command?: string[]; positional?: string[] };
+  /** Reason per caller that does not get this operation. */
+  exclude?: Partial<Record<Caller, string>>;
+}
+
+function defineOperation<App = unknown>(): <Input, Output>(definition: OperationDefinition<App, Input, Output>) => Operation<App, Input, Output>;
+
+interface RegistryOptions<App> {
+  /** The tool's name: the CLI binary, the MCP server name. */
+  name: string;
+  /** The interfaces this tool serves. An operation must be reachable or excluded on each. */
+  callers: Caller[];
+  /** Runs before every operation's own `allow`. */
+  allow?(ctx: CallContext<App>, operation: Operation<App>): true | { needs: string };
+  approval?: {
+    /** True when a person approved this exact request. The host stores and consumes grants. */
+    check(request: ApprovalRequest<App>): boolean | Promise<boolean>;
+    /** Where a signed-in person approves it. Returned in the failure, and by MCP as URL elicitation. */
+    url?(request: ApprovalRequest<App>): string | Promise<string>;
+  };
+  /** Called after every call, for usage counts and audit (whoacted). Errors here are swallowed. */
+  onCall?(event: CallEvent): void | Promise<void>;
+  docs?(code: string): string | undefined;
+}
+
+function createRegistry<App, const Ops extends readonly Operation<App>[]>(operations: Ops, options: RegistryOptions<App>): Registry<App, Ops>;
+```
+
+`createRegistry` throws an `OperationDefinitionError` naming the operation when:
+
+- a name is malformed or duplicated, or two operations claim one MCP tool name or one CLI command;
+- `description` is empty, or a write or destructive operation has no `report`;
+- an operation has neither an `mcp` entry nor `exclude.mcp` while `callers` includes `"mcp"`, or has both;
+- `mcp.tool` is not snake case, `mcp.via` names a missing operation, an operation that is not a `tool`, or one whose kind is weaker than the covered operation (`read` < `write` < `destructive`);
+- an `exclude` reason is empty, or names a caller the registry does not serve;
+- an operation has `approval` and the registry has no `approval.check`;
+- an input schema lacks `~standard.validate` or `~standard.jsonSchema`.
+
+### Calling
+
+```ts
+interface CallContext<App> {
+  caller: Caller;
+  app: App;
+  /** The person responsible. */
+  user?: { id: string; name?: string };
+  /** The agent or program acting for them. */
+  actor?: { id: string; kind: "agent" | "program"; name?: string };
+  readOnly?: boolean;
+  signal?: AbortSignal;
+  /** Set only by an adapter that asked a person directly, such as the CLI prompt in a terminal. */
+  confirmedByPerson?: boolean;
+}
+
+interface RunContext<App> extends CallContext<App> {
+  signal: AbortSignal;
+  /** Runs another operation through the same pipeline and context, and returns its output or throws its failure. */
+  call<Name>(name: Name, input: InputOf<Name>): Promise<OutputOf<Name>>;
+}
+
+registry.call(name: string, input: unknown, ctx: CallContext<App>): Promise<Result>;
+registry.list(ctx: CallContext<App>): Operation<App>[]; // served to ctx.caller and allowed
+registry.get(name: string): Operation<App> | undefined;
+registry.operations: readonly Operation<App>[];
+registry.options: RegistryOptions<App>;
+```
+
+The pipeline, in order. The first failing step returns its failure.
+
+1. Find the operation: `WHOCALLS_UNKNOWN_OPERATION`. The fix lists the closest names.
+2. Excluded for `ctx.caller`: `WHOCALLS_EXCLUDED`, with the reason as `why`. A nested `ctx.call` skips this step, because `via` and jobs reach operations their caller cannot call directly.
+3. Validate the input: `WHOCALLS_INVALID_INPUT`, with every issue and its path.
+4. Read-only: `WHOCALLS_READ_ONLY`.
+5. `allow` of the registry, then of the operation: `WHOCALLS_NOT_ALLOWED`, with `needs`.
+6. Approval, when `approval` is `"person"` or its predicate returns true, unless `ctx.confirmedByPerson`: `approval.check({ operation, inputHash, input, ctx })`. False gives `WHOCALLS_APPROVAL_REQUIRED` with `approvalUrl` when `approval.url` exists. `inputHash` is the SHA-256, in hex, of the operation name and the validated input as JSON with sorted keys.
+7. Run, with `ctx.signal` joined with the timeout. A timeout gives `WHOCALLS_TIMEOUT` with the elapsed time and the limit. Any other throw gives `WHOCALLS_FAILED`, or the thrown `OperationError`'s own code, why and fix.
+8. Report: `report(output, input)` becomes `message`.
+
+```ts
+type Result<Output = unknown> =
+  | { ok: true; operation: string; changed: "yes" | "no"; output: Output; message?: string; durationMs: number }
+  | { ok: false; operation: string; changed: "no" | "unknown"; failure: Failure; durationMs: number };
+
+interface Failure {
+  code: string; // WHOCALLS_* or the handler's own
+  why: string;
+  fix?: string;
+  docs?: string;
+  needs?: string;
+  approvalUrl?: string;
+  issues?: { path: string; message: string }[];
+}
+```
+
+`changed` for a success is `"no"` for a read, a `readOnlyWhen` call, or a handler that returned `unchanged(output, message)`, and `"yes"` otherwise. For a failure it is `"no"` when the handler never started or the kind is `read`, and `"unknown"` when a write or destructive handler threw or timed out, unless it threw `new OperationError({ ..., changed: "no" })`.
+
+`formatMatrix(registry)` returns the operation by caller table as text: one row per operation, one column per caller, each cell the tool or command name, `via <name>`, `catalog` or `excluded`.
+
+## MCP
+
+```ts
+createMcpServer(registry, {
+  version: string,
+  instructions?: string,
+  context(request: Request | undefined): Omit<CallContext<App>, "caller"> | Promise<...>,
+}): {
+  /** Streamable HTTP, stateless: POST with JSON-RPC, JSON responses. */
+  fetch(request: Request): Promise<Response>;
+  /** One JSON-RPC message in, its response out, for stdio and tests. */
+  handle(message: unknown, request?: Request): Promise<unknown>;
+  /** Serves stdio: newline-delimited JSON-RPC on the given streams. */
+  stdio(io?: { input: ReadableStream<Uint8Array>; output: WritableStream<Uint8Array> }): Promise<void>;
+  /** The `tools/list` result for this context. */
+  listTools(ctx?): Promise<McpTool[]>;
+}
+```
+
+- Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`. Follow the current MCP specification at https://modelcontextprotocol.io/specification and negotiate the protocol version the client sends when it is one the server knows.
+- `tools/list` has one tool per operation with `mcp.tool` that `allow` permits. `name` and `title` come from the definition, `description` from the operation, `inputSchema` from Standard JSON Schema (target `draft-2020-12`), `annotations` from the kind: `readOnlyHint`, `destructiveHint`, `idempotentHint`.
+- When at least one listed operation is `catalog: true`, four more tools appear: `search_operations` (query, returns names and summaries), `describe_operation` (name, returns description and input schema), `run_read_operation` and `run_write_operation` (name and input). `run_read_operation` refuses any call that is not read-only at the server. The search tool's description names the groups the catalog covers.
+- A `via` operation never appears and cannot be called by name over MCP.
+- A successful call returns the message, or the output as JSON when there is none, as text content, and the output as `structuredContent` when it is an object. A failure returns `isError: true` with `why`, `fix` and whether anything changed, as text.
+- `WHOCALLS_APPROVAL_REQUIRED` with an `approvalUrl` uses URL mode elicitation as the specification defines it for the negotiated version, and falls back to an `isError` result that carries the URL.
+- With `readOnly` in the context, write tools are not listed and are refused when called.
+
+## HTTP and the typed client
+
+```ts
+createHttpHandler(registry, {
+  base?: string, // default "/operations"
+  context(request: Request): Omit<CallContext<App>, "caller"> | Promise<...>,
+  caller?: (request: Request) => Caller, // default "http"; a UI sends `whocalls-caller: ui`
+  maxBytes?: number,
+}): (request: Request) => Promise<Response>;
+```
+
+- `POST <base>/<name>` with the input as a JSON body returns the `Result` as JSON. Status: 200 ok, 400 invalid input, 403 not allowed or read-only, 404 unknown or excluded, 409 approval required, 504 timeout, 500 failed.
+- `GET <base>` returns the manifest: each operation the caller may use, with kind, summary, description and input schema.
+- The handler honours `whocalls-caller: ui` only when the registry serves `"ui"`.
+
+```ts
+const client = createClient<typeof registry>({ url, caller?: "ui" | "http", fetch?, headers? });
+await client.flags.set({ environment: "production", flag: "checkout", state: "off" }); // Result<Output>
+await client.call("flags.set", input);
+```
+
+The client is a `Proxy`: property access builds the dotted name. Types come from the registry type only, so a UI imports the registry as a type and ships none of its code.
+
+## CLI
+
+```ts
+createCli(registry, {
+  version: string,
+  context(): Omit<CallContext<App>, "caller" | "confirmedByPerson"> | Promise<...>,
+  io?: Io, // readerly's
+}): {
+  run(argv: string[]): Promise<number>; // exit code
+  commands(): { command: string[]; operation: string }[];
+}
+```
+
+- The command is the name's segments (`flags.set` → `mytool flags set`), or `cli.command`.
+- Flags come from the input's JSON Schema: one `--kebab-case` flag per top-level property; booleans take no value and have `--no-`; arrays repeat; nested objects take JSON. `cli.positional` names properties filled by position. `--input <json | @file | ->` passes the whole input.
+- Global flags: `--help`, `--version`, `--json`, `--yes`, `--read-only`. Argument parsing uses `node:util` `parseArgs`.
+- `mytool --help` lists the commands with summaries. `mytool flags set --help` prints the description and each flag with its schema description, type and default.
+- Output goes through readerly's `createOut`: the message for a person, a compact record for an agent, the full `Result` for `--json`. A failure prints `why` on the first line, then `fix`, and sets a non-zero exit code: 2 for usage and invalid input, 1 otherwise.
+- A destructive operation, or one that needs approval, asks through `out.confirm`. A person in a terminal who agrees sets `confirmedByPerson`. `--yes` sets it for scripts a person wrote. An agent reader gets the `next:` line readerly prints and nothing runs.
+- `mytool mcp` serves the registry over stdio when the registry serves `"mcp"`.
+
+## Check
+
+```ts
+checkInterfaces(registry, surfaces: Partial<Record<Caller, SurfaceEntry[]>>, options?): { problems: Problem[]; matrix: string };
+
+type SurfaceEntry =
+  | { id: string; operations: string[] } // a tool, a command, a route or a UI action, and what it reaches
+  | { id: string; only: string };        // lives on this interface alone, with the reason
+```
+
+Surface helpers turn what an interface serves into entries: `mcpSurface(registry, tools)` from a `tools/list` result, `cliSurface(cli.commands())`, `httpSurface(manifest)` from `GET <base>`, `uiSurface(scan)` from `scanClientCalls`.
+
+Problems, each with a `code`, the operation or entry it names and a `fix`:
+
+- `MISSING`: an operation is neither reachable nor excluded on a served caller. Reachable on MCP means its tool is listed, the tool of its `via` target is listed, or the catalog tools are listed and it is `catalog: true`.
+- `EXCLUDED_BUT_SERVED`: an interface serves an operation the registry excludes for it.
+- `UNKNOWN_ENTRY`: an interface serves a tool, command, route or action that maps to no operation and has no `only` reason.
+- `UNKNOWN_OPERATION`: an entry names an operation the registry does not have.
+- `NO_SURFACE`: the registry serves a caller and the check received no surface for it.
+- `MULTI_OPERATION_ACTION` (warning): a UI action reaches several operations, which suggests a missing job.
+- MCP shape: hints that disagree with the kind, an input property without a description, more than 30 tools. `options.mcpToolList` takes a function such as is-mcp-ok's tool list check and adds its findings.
+
+`checkBoundary(registry, adapters, { denied, operations? })` calls each write and destructive operation through each given adapter in memory with the `denied` context and with no approval grant, and reports any call whose handler ran.
+
+## Vite
+
+`scanClientCalls(files, { client?: string[] })` reads source text and returns, per file, the operations called through the typed client: `client.flags.set(` and `client.call("flags.set"`. The default client identifiers are `client` and `whocalls`. It is a text scan: it does not see a hand-written `fetch` or a name built at run time.
+
+`whocallsUi({ include, client?, output? })` is a Vite plugin that runs the scan over the modules of a build and writes the result as JSON, for `uiSurface` in the test.

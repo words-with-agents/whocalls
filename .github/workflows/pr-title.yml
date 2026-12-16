@@ -1,0 +1,32 @@
+name: PR title
+
+# Squash merges land PR titles on main; only the release workflow uses version titles.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  conventional-title:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check the pull request title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          version_pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ "$BASE_REF" == main && "$HEAD_REPOSITORY" == "$REPOSITORY" && "$HEAD_REF" == release/v* && "$TITLE" =~ $version_pattern ]]; then
+            exit 0
+          fi
+
+          pattern='^(feat|fix|perf|refactor|docs|test|build|ci|chore)(\([^)]+\))?!?: [a-z]'
+          if ! [[ "$TITLE" =~ $pattern ]]; then
+            echo "::error title=PR title::Use 'type(scope)!: summary' with type feat, fix, perf, refactor, docs, test, build, ci or chore, scope and ! optional, and a lowercase first letter after the colon. Got: $TITLE"
+            exit 1
+          fi
