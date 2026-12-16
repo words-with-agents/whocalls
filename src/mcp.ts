@@ -1,10 +1,20 @@
 // An MCP server over JSON-RPC 2.0, with no SDK. It speaks the stateless revision 2026-07-28
 // (`server/discover`, `_meta` on every request) and the two `initialize` revisions before it.
+import {
+  callContext,
+  foreignOrigin,
+  HostFailure,
+  hostStep,
+  isRecord,
+  jsonSchemaOf,
+  refusal,
+  type HostContext,
+} from "./adapter.ts";
+import { mcpSurface, type SurfaceEntry } from "./check.ts";
 import { CATALOG_TOOLS, toolHints, type McpTool } from "./interfaces.ts";
 import {
   OperationDefinitionError,
   type CallContext,
-  type Failure,
   type Operation,
   type Result,
 } from "./operation.ts";
@@ -12,14 +22,13 @@ import type { Registry } from "./registry.ts";
 
 export type { McpTool, McpToolAnnotations } from "./interfaces.ts";
 
-/** What the host knows about the caller. MCP never sets `confirmedByPerson`: a model cannot approve. */
-export type McpCallContext<App> = Omit<CallContext<App>, "caller" | "confirmedByPerson">;
-
 export interface McpServerOptions<App> {
-  version: string;
   instructions?: string;
-  /** The call context for an HTTP request, or for stdio, where `request` is undefined. */
-  context(request: Request | undefined): McpCallContext<App> | Promise<McpCallContext<App>>;
+  /**
+   * The call context for an HTTP request, or for stdio, where `request` is undefined. Authentication
+   * runs before `fetch`; permissions load here. MCP drops `confirmedByPerson`: a model cannot approve.
+   */
+  context(request: Request | undefined): HostContext<App> | Promise<HostContext<App>>;
   /** Origins a browser may call `fetch` from besides the server's own. Requests without an `Origin` header pass. */
   origins?: string[];
 }
@@ -48,8 +57,8 @@ export interface McpServer {
   handle(message: unknown, request?: Request): Promise<JsonRpcResponse | undefined>;
   /** Serves newline-delimited JSON-RPC until the input ends, on the process's stdin and stdout by default. */
   stdio(io?: McpStdio): Promise<void>;
-  /** The `tools/list` result for the context of `request`, or the stdio context. */
-  listTools(request?: Request): Promise<McpTool[]>;
+  /** Every tool the server can list, whatever `allow` and read-only mode hide, for `checkInterfaces`. */
+  surface(): SurfaceEntry[];
 }
 
 const MODERN = "2026-07-28";
@@ -105,18 +114,17 @@ export function createMcpServer<App>(
           ...(catalog.some((op) => op.kind !== "read") ? [CATALOG_TOOLS.runWrite] : []),
         ],
   );
-  const serverInfo = { name: registry.options.name, version: options.version };
+  const serverInfo = { name: registry.options.name, version: registry.options.version };
   const instructions =
     options.instructions === undefined ? {} : { instructions: options.instructions };
 
-  async function callContext(request: Request | undefined): Promise<CallContext<App>> {
-    const ctx = await options.context(request);
+  async function contextOf(request: Request | undefined): Promise<CallContext<App>> {
     // Closing the response stream cancels an HTTP request in MCP, so the handler sees it.
-    return { ...ctx, caller: "mcp", signal: ctx.signal ?? request?.signal };
+    return callContext(await options.context(request), "mcp", request?.signal);
   }
 
-  function toolsFor(ctx: CallContext<App>): McpTool[] {
-    const listed = registry.list(ctx);
+  /** The tools for `listed`, the operations `registry.list` returns, or all of them for the surface. */
+  function toolsOf(listed: readonly Operation<App>[], readOnly: boolean): McpTool[] {
     const list: McpTool[] = [];
     for (const op of listed) {
       if (!op.mcp || !("tool" in op.mcp)) continue;
@@ -130,11 +138,11 @@ export function createMcpServer<App>(
       });
     }
     const listedCatalog = listed.filter((op) => op.mcp && "catalog" in op.mcp);
-    if (listedCatalog.length > 0) list.push(...catalogToolList(listedCatalog, ctx));
+    if (listedCatalog.length > 0) list.push(...catalogToolList(listedCatalog, readOnly));
     return list;
   }
 
-  function catalogToolList(listed: Operation<App>[], ctx: CallContext<App>): McpTool[] {
+  function catalogToolList(listed: Operation<App>[], readOnly: boolean): McpTool[] {
     const groups = [...new Set(listed.map((op) => op.name.split(".")[0]))].join(", ");
     const writes = listed.filter((op) => op.kind !== "read");
     const run = (name: string, description: string): McpTool => ({
@@ -194,7 +202,7 @@ export function createMcpServer<App>(
       },
     ];
     // A write tool in a read-only session, or with no write behind it, is one more tool a model can misuse.
-    if (writes.length > 0 && !ctx.readOnly) {
+    if (writes.length > 0 && !readOnly) {
       list.push({
         ...run(
           CATALOG_TOOLS.runWrite,
@@ -204,7 +212,8 @@ export function createMcpServer<App>(
         annotations: {
           title: "Run a write operation",
           readOnlyHint: false,
-          destructiveHint: writes.some((op) => op.kind === "destructive"),
+          // The runner adds only when every write behind it does.
+          destructiveHint: !writes.every((op) => op.kind === "write" && op.additive === true),
           idempotentHint: false,
         },
       });
@@ -224,12 +233,26 @@ export function createMcpServer<App>(
     if (!op && !catalogTools.has(name)) {
       return { error: { code: INVALID_PARAMS, message: `Unknown tool: ${name}` } };
     }
-    const ctx = await callContext(request);
+    const target = op ?? (typeof args.name === "string" ? args.name : "");
+    // A throwing context or allow fails the call like any other failure, as on HTTP and the CLI.
+    const outcome = await hostStep(target, async () =>
+      runTool(name, op, args, await contextOf(request), approval),
+    );
+    return outcome instanceof HostFailure ? answer(outcome.result, "result") : outcome;
+  }
+
+  async function runTool(
+    name: string,
+    op: string | undefined,
+    args: Record<string, unknown>,
+    ctx: CallContext<App>,
+    approval: ApprovalChannel,
+  ): Promise<Outcome> {
     if (op) return answer(await registry.call(op, args, ctx), approval);
 
     if (name === CATALOG_TOOLS.search) {
       const query = args.query ?? "";
-      if (typeof query !== "string") return invalidArgument(name, "query", "a string");
+      if (typeof query !== "string") return invalidArgument(name, "", "query", "a string");
       const words = query.toLowerCase().split(/\s+/).filter(Boolean);
       const operations = listedCatalog(ctx)
         .filter((candidate) => {
@@ -241,17 +264,17 @@ export function createMcpServer<App>(
     }
 
     const target = args.name;
-    if (typeof target !== "string") return invalidArgument(name, "name", "a string");
+    if (typeof target !== "string") return invalidArgument(name, "", "name", "a string");
     const found = listedCatalog(ctx).find((candidate) => candidate.name === target);
     if (name === CATALOG_TOOLS.describe) {
-      if (!found) return answer(notInCatalog(name, target), approval);
+      if (!found) return answer(notInCatalog(target), approval);
       const { kind, summary, description } = found;
       return data({ name: target, kind, summary, description, inputSchema: inputSchemaOf(found) });
     }
 
     const input = args.input ?? {};
-    if (!isRecord(input)) return invalidArgument(name, "input", "an object");
-    if (!found) return answer(notInCatalog(name, target), approval);
+    if (!isRecord(input)) return invalidArgument(name, target, "input", "an object");
+    if (!found) return answer(notInCatalog(target), approval);
     const readOnly = name === CATALOG_TOOLS.runRead || ctx.readOnly;
     return answer(await registry.call(target, input, { ...ctx, readOnly }), approval);
   }
@@ -288,8 +311,8 @@ export function createMcpServer<App>(
     try {
       outcome = await dispatch(method, params, session, request);
     } catch {
-      // A throwing context or allow is the host's bug, and its message may hold secrets: the
-      // client gets a plain JSON-RPC error instead of a dropped request.
+      // Only tools/list gets here: a call turns a throwing host into a failed Result. The
+      // message may hold secrets, so the client gets a plain JSON-RPC error.
       outcome = {
         error: { code: INTERNAL_ERROR, message: `Internal error while answering ${method}.` },
       };
@@ -321,14 +344,21 @@ export function createMcpServer<App>(
         case "server/discover":
           return complete({
             result: {
-              supportedVersions: [MODERN],
+              // Every version this endpoint answers, as -32022 lists them.
+              supportedVersions: VERSIONS,
               capabilities: { tools: {} },
+              // The answer holds no user data, but a new deploy may change it.
+              ttlMs: 0,
+              cacheScope: "public",
               ...instructions,
               _meta: { [META.serverInfo]: serverInfo },
             },
           });
         case "tools/list":
-          return complete({ result: { tools: toolsFor(await callContext(request)) } });
+          // The list depends on who asks, through allow and read-only mode.
+          return complete({
+            result: { tools: await toolsFor(request), ttlMs: 0, cacheScope: "private" },
+          });
         case "tools/call": {
           const retried = isRecord(params.inputResponses);
           const channel = !retried && hasUrlElicitation(capabilities) ? "input-required" : "result";
@@ -358,7 +388,7 @@ export function createMcpServer<App>(
       case "ping":
         return { result: {} };
       case "tools/list":
-        return { result: { tools: toolsFor(await callContext(request)) } };
+        return { result: { tools: await toolsFor(request) } };
       case "tools/call":
         return callTool(
           params,
@@ -371,14 +401,15 @@ export function createMcpServer<App>(
     return methodNotFound(method);
   }
 
+  async function toolsFor(request: Request | undefined): Promise<McpTool[]> {
+    const ctx = await contextOf(request);
+    return toolsOf(registry.list(ctx), ctx.readOnly === true);
+  }
+
   return {
     async fetch(request) {
-      const origin = request.headers.get("origin");
-      if (
-        origin !== null &&
-        origin !== new URL(request.url).origin &&
-        !options.origins?.includes(origin)
-      ) {
+      const origin = foreignOrigin(request, options.origins);
+      if (origin !== undefined) {
         return json(
           403,
           failure(null, {
@@ -466,7 +497,7 @@ export function createMcpServer<App>(
       await writer.close();
     },
 
-    listTools: async (request) => toolsFor(await callContext(request)),
+    surface: () => mcpSurface(registry, toolsOf(registry.operations, false)),
   };
 }
 
@@ -530,21 +561,18 @@ function data(value: Record<string, unknown>): Outcome {
   };
 }
 
-function refusal(operation: string, failure: Failure): Result {
-  return { ok: false, operation, changed: "no", failure, durationMs: 0 };
-}
-
-function notInCatalog(tool: string, name: string): Result {
-  return refusal(tool, {
+function notInCatalog(name: string): Result {
+  return refusal(name, {
     code: "WHOCALLS_NOT_IN_CATALOG",
     why: `${name} is not a catalog operation this caller can use.`,
     fix: `Find catalog operations with ${CATALOG_TOOLS.search}; an operation with its own tool is called through that tool.`,
   });
 }
 
-function invalidArgument(tool: string, path: string, expected: string): Outcome {
+/** `operation` is the catalog operation the call names, or empty when it names none. */
+function invalidArgument(tool: string, operation: string, path: string, expected: string): Outcome {
   return answer(
-    refusal(tool, {
+    refusal(operation, {
       code: "WHOCALLS_INVALID_INPUT",
       why: `${tool} rejected its input: ${path}: expected ${expected}.`,
       fix: "Correct each field in `issues` and call again.",
@@ -618,6 +646,7 @@ function statusOf(response: JsonRpcResponse, modern: boolean): number {
   switch (response.error.code) {
     case METHOD_NOT_FOUND:
       return 404;
+    // Our choice: the specification gives no status for -32603, and 500 is what HTTP means by it.
     case INTERNAL_ERROR:
       return 500;
   }
@@ -629,7 +658,7 @@ function json(status: number, body: JsonRpcResponse): Response {
 }
 
 function inputSchemaOf(op: Operation<never>): McpTool["inputSchema"] {
-  const schema = op.input["~standard"].jsonSchema.input({ target: "draft-2020-12" });
+  const schema = jsonSchemaOf(op);
   if (schema.type !== "object") {
     throw new OperationDefinitionError(
       op.name,
@@ -637,10 +666,6 @@ function inputSchemaOf(op: Operation<never>): McpTool["inputSchema"] {
     );
   }
   return { ...schema, type: "object" };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 // The one Node import: loaded only when stdio runs without streams, so fetch stays web-platform only.

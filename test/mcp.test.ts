@@ -2,19 +2,15 @@ import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import { checkMcpToolList, fetchMcpToolList } from "is-mcp-ok";
 import * as v from "valibot";
 import { describe, expect, it } from "vite-plus/test";
-import { checkInterfaces, mcpSurface } from "../src/check.ts";
+import { checkInterfaces } from "../src/check.ts";
 import {
   createRegistry,
   defineOperation,
   OperationDefinitionError,
+  type HostContext,
   type Registry,
 } from "../src/index.ts";
-import {
-  createMcpServer,
-  type JsonRpcResponse,
-  type McpCallContext,
-  type McpServer,
-} from "../src/mcp.ts";
+import { createMcpServer, type JsonRpcResponse, type McpServer, type McpTool } from "../src/mcp.ts";
 import { createApp, type App } from "./example/app.ts";
 import { grantKey, operations, registry } from "./example/registry.ts";
 
@@ -26,10 +22,9 @@ const CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities";
 const staging = { environment: "staging", flag: "checkout", state: "off" };
 const production = { environment: "production", flag: "checkout", state: "off" };
 
-function setup(ctx: Partial<McpCallContext<App>> = {}, flags: Registry<App> = registry) {
+function setup(ctx: Partial<HostContext<App>> = {}, flags: Registry<App> = registry) {
   const app = ctx.app ?? createApp();
   const server = createMcpServer(flags, {
-    version: "1.2.3",
     instructions: "Find a flag before you set it.",
     context: () => ({ user: { id: "u1", name: "Ada" }, ...ctx, app }),
     origins: ["https://console.flags.test"],
@@ -104,7 +99,9 @@ async function call(server: McpServer, name: string, args: Record<string, unknow
   ) as unknown as ToolResult;
 }
 
-const toolNames = async (server: McpServer) => (await server.listTools()).map((tool) => tool.name);
+const listTools = async (server: McpServer) =>
+  resultOf(await rpc(server, "tools/list")).tools as McpTool[];
+const toolNames = async (server: McpServer) => (await listTools(server)).map((tool) => tool.name);
 
 describe("handshake", () => {
   it("answers server/discover for 2026-07-28 over fetch", async () => {
@@ -113,9 +110,11 @@ describe("handshake", () => {
     expect(status).toBe(200);
     expect(resultOf(body)).toEqual({
       resultType: "complete",
-      supportedVersions: [MODERN],
+      supportedVersions: [MODERN, "2025-11-25", "2025-06-18"],
       capabilities: { tools: {} },
       instructions: "Find a flag before you set it.",
+      ttlMs: 0,
+      cacheScope: "public",
       _meta: { "io.modelcontextprotocol/serverInfo": { name: "flags", version: "1.2.3" } },
     });
   });
@@ -202,7 +201,7 @@ describe("tools/list", () => {
       annotations: {
         title: "Set a flag",
         readOnlyHint: false,
-        destructiveHint: false,
+        destructiveHint: true,
         idempotentHint: true,
       },
     });
@@ -232,16 +231,12 @@ describe("tools/list", () => {
           mcp: { tool: "say", title: "Say" },
         }),
       ],
-      { name: "echo", callers: ["mcp"] },
+      { name: "echo", version: "1.0.0", callers: ["mcp"] },
     );
-    expect(() =>
-      createMcpServer(scalar, { version: "1", context: () => ({ app: undefined }) }),
-    ).toThrow(OperationDefinitionError);
+    expect(() => createMcpServer(scalar, { context: () => ({ app: undefined }) })).toThrow(
+      OperationDefinitionError,
+    );
   });
-
-  // A `write` serves destructiveHint: false, as MCP defines it for an additive update, and the
-  // Connectors Directory asks every tool for one true hint; is-mcp-ok warns MCP0002 for that alone.
-  const directoryWarning = [{ code: "MCP0002", tool: "set_flag" }];
 
   it("passes is-mcp-ok, read over Streamable HTTP", async () => {
     const { server } = setup();
@@ -250,21 +245,17 @@ describe("tools/list", () => {
     });
     expect(list.tools.map((tool) => tool.name)).toEqual(await toolNames(server));
     const findings = checkMcpToolList(list).filter((finding) => finding.severity !== "info");
-    expect(findings.map(({ code, tool }) => ({ code, tool }))).toEqual(directoryWarning);
+    expect(findings).toEqual([]);
   });
 
   it("passes checkInterfaces with no MCP problem", async () => {
     const { server } = setup();
     const { problems } = checkInterfaces(
       registry,
-      { mcp: mcpSurface(registry, await server.listTools()) },
+      { mcp: server.surface() },
       { mcpToolList: checkMcpToolList },
     );
-    expect(
-      problems
-        .filter((problem) => problem.caller === "mcp")
-        .map(({ code, entry }) => ({ code, tool: entry })),
-    ).toEqual(directoryWarning);
+    expect(problems.filter((problem) => problem.caller === "mcp")).toEqual([]);
   });
 });
 
@@ -435,6 +426,7 @@ describe("catalog tools", () => {
     for (const name of ["flags.set", "notices.post", "cache.clear", "flags.nope"]) {
       const result = await call(server, "run_read_operation", { name, input: staging });
       expect(result.structuredContent).toMatchObject({
+        operation: name,
         failure: { code: "WHOCALLS_NOT_IN_CATALOG" },
       });
       const described = await call(server, "describe_operation", { name });
@@ -451,6 +443,7 @@ describe("catalog tools", () => {
       input: "production",
     });
     expect(result.structuredContent).toMatchObject({
+      operation: "flags.export",
       failure: {
         code: "WHOCALLS_INVALID_INPUT",
         issues: [{ path: "input", message: "expected an object" }],
@@ -479,13 +472,13 @@ describe("catalog tools", () => {
 
     it("adds run_write_operation, destructive when a catalog write is", async () => {
       const { server } = setup({}, flags);
-      const tools = await server.listTools();
+      const tools = await listTools(server);
       expect(tools.at(-1)).toMatchObject({
         name: "run_write_operation",
         description: expect.stringContaining("flags.archive"),
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
       });
-      const { problems } = checkInterfaces(flags, { mcp: mcpSurface(flags, tools) });
+      const { problems } = checkInterfaces(flags, { mcp: server.surface() });
       expect(problems.filter((problem) => problem.caller === "mcp")).toEqual([]);
       expect(await toolNames(setup({ readOnly: true }, flags).server)).not.toContain(
         "run_write_operation",
@@ -710,5 +703,101 @@ describe("stdio", () => {
     ]);
     await server.stdio(io);
     expect(resultOf(responses()[1]!)).toMatchObject({ isError: true });
+  });
+});
+
+describe("what the host may not decide", () => {
+  it("drops confirmedByPerson from the host context", async () => {
+    const { app, server } = setup({
+      user: { id: "u1" },
+      confirmedByPerson: true,
+    } as Partial<HostContext<App>>);
+    const result = await call(server, "set_flag", production);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      failure: { code: "WHOCALLS_APPROVAL_REQUIRED" },
+    });
+    expect(app.store.flags[1]?.state).toBe("on");
+  });
+
+  it("answers a throwing context or allow with a WHOCALLS_HOST_FAILED tool error, without the message", async () => {
+    const throwing = createMcpServer(registry, {
+      context: () => {
+        throw new Error("token sk-123");
+      },
+    });
+    const result = await call(throwing, "find_flags");
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      ok: false,
+      operation: "flags.find",
+      changed: "no",
+      failure: { code: "WHOCALLS_HOST_FAILED" },
+    });
+    expect(JSON.stringify(result)).not.toContain("sk-123");
+
+    const denying = createRegistry(operations, {
+      ...registry.options,
+      allow: () => {
+        throw new Error("token sk-123");
+      },
+    });
+    const app = createApp();
+    const allowThrows = createMcpServer(denying, { context: () => ({ app }) });
+    const refused = await call(allowThrows, "set_flag", staging);
+    expect(refused.structuredContent).toMatchObject({ failure: { code: "WHOCALLS_HOST_FAILED" } });
+    expect(app.store.flags[0]?.state).toBe("on");
+  });
+});
+
+describe("hints and caching", () => {
+  const operation = defineOperation<App>();
+  const noteInput = toStandardJsonSchema(
+    v.object({ text: v.pipe(v.string(), v.description("The note text.")) }),
+  );
+  const addNote = operation({
+    name: "notes.add",
+    kind: "write",
+    additive: true,
+    description: "Adds a note to the flag log. It never edits or removes a note.",
+    input: noteInput,
+    run: (input, ctx) => {
+      ctx.app.store.notices.push(input.text);
+      return { added: input.text };
+    },
+    report: (output) => `Added "${output.added}".`,
+    mcp: { tool: "add_note", title: "Add a note" },
+  });
+  const pinNote = operation({
+    name: "notes.pin",
+    kind: "write",
+    additive: true,
+    description: "Pins a new note to the top of the flag log.",
+    input: noteInput,
+    run: (input) => ({ pinned: input.text }),
+    report: (output) => `Pinned "${output.pinned}".`,
+    mcp: { catalog: true },
+  });
+  const flags = createRegistry([...operations, addNote, pinNote], registry.options);
+
+  it("serves an additive write as not destructive, and run_write_operation too when every catalog write is", async () => {
+    const { server } = setup({}, flags);
+    const tools = await listTools(server);
+    expect(tools.find((tool) => tool.name === "add_note")?.annotations).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+    });
+    expect(tools.find((tool) => tool.name === "run_write_operation")?.annotations).toMatchObject({
+      destructiveHint: false,
+    });
+    const { problems } = checkInterfaces(flags, { mcp: server.surface() });
+    expect(problems.filter((problem) => problem.caller === "mcp")).toEqual([]);
+  });
+
+  it("says how long a 2026-07-28 tools/list may be cached, and for whom", async () => {
+    const { server } = setup();
+    const { body } = await modern(server, "tools/list");
+    expect(resultOf(body)).toMatchObject({ ttlMs: 0, cacheScope: "private" });
   });
 });
