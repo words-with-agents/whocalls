@@ -35,47 +35,47 @@ function success(result: Result) {
   return result;
 }
 
-const staging = { environment: "staging", flag: "checkout", state: "off" };
-const production = { environment: "production", flag: "checkout", state: "off" };
+// Many cases send input the types refuse, to see the pipeline's validation answer.
+const call = (name: string, input: unknown, ctx: CallContext<App>) =>
+  registry.call(name, input, ctx);
+
+const staging = { environment: "staging", flag: "checkout", state: "off" } as const;
+const production = { environment: "production", flag: "checkout", state: "off" } as const;
 
 describe("registry.call, in pipeline order", () => {
   it("1. finds the operation, and lists the closest names", async () => {
-    const result = failure(await registry.call("flags.sett", staging, operator()));
+    const result = failure(await call("flags.sett", staging, operator()));
     expect(result).toMatchObject({ operation: "flags.sett", changed: "no" });
     expect(result.failure.code).toBe("WHOCALLS_UNKNOWN_OPERATION");
     expect(result.failure.fix).toMatch(/^Use one of: flags\.set, /);
   });
 
   it("2. refuses an operation excluded for the caller, with the reason", async () => {
-    const result = failure(await registry.call("cache.clear", {}, operator({ caller: "mcp" })));
+    const result = failure(await call("cache.clear", {}, operator({ caller: "mcp" })));
     expect(result.failure).toEqual({
       code: "WHOCALLS_EXCLUDED",
       why: "Clearing the cache slows every service for a minute; an operator runs `flags cache clear` from the CLI.",
     });
-    expect(
-      failure(await registry.call("keys.rotate", {}, operator({ caller: "ui" }))).failure.code,
-    ).toBe("WHOCALLS_EXCLUDED");
+    expect(failure(await call("keys.rotate", {}, operator({ caller: "ui" }))).failure.code).toBe(
+      "WHOCALLS_EXCLUDED",
+    );
   });
 
   it("2. refuses a via operation called by name over MCP", async () => {
-    const result = failure(
-      await registry.call("notices.post", { text: "hi" }, operator({ caller: "mcp" })),
-    );
+    const result = failure(await call("notices.post", { text: "hi" }, operator({ caller: "mcp" })));
     expect(result.failure.code).toBe("WHOCALLS_EXCLUDED");
     expect(result.failure.why).toMatch(/runs inside flags\.set/);
   });
 
   it("2 before 3: an excluded call is refused before its input is read", async () => {
     const result = failure(
-      await registry.call("cache.clear", { dryRun: "yes" }, operator({ caller: "mcp" })),
+      await call("cache.clear", { dryRun: "yes" }, operator({ caller: "mcp" })),
     );
     expect(result.failure.code).toBe("WHOCALLS_EXCLUDED");
   });
 
   it("3. validates the input and reports every issue with its path", async () => {
-    const result = failure(
-      await registry.call("flags.set", { environment: "dev", flag: "" }, operator()),
-    );
+    const result = failure(await call("flags.set", { environment: "dev", flag: "" }, operator()));
     expect(result.failure.code).toBe("WHOCALLS_INVALID_INPUT");
     expect(result.failure.issues?.map((issue) => issue.path)).toEqual([
       "environment",
@@ -86,20 +86,16 @@ describe("registry.call, in pipeline order", () => {
   });
 
   it("3 before 4: invalid input is reported before read-only", async () => {
-    const result = failure(await registry.call("flags.set", {}, operator({ readOnly: true })));
+    const result = failure(await call("flags.set", {}, operator({ readOnly: true })));
     expect(result.failure.code).toBe("WHOCALLS_INVALID_INPUT");
   });
 
   it("4. refuses a write in read-only mode, and runs reads and readOnlyWhen calls", async () => {
     const ctx = operator({ readOnly: true });
-    expect(failure(await registry.call("flags.set", staging, ctx)).failure.code).toBe(
-      "WHOCALLS_READ_ONLY",
-    );
-    expect(failure(await registry.call("cache.clear", {}, ctx)).failure.code).toBe(
-      "WHOCALLS_READ_ONLY",
-    );
-    expect(success(await registry.call("flags.find", {}, ctx)).changed).toBe("no");
-    expect(success(await registry.call("cache.clear", { dryRun: true }, ctx))).toMatchObject({
+    expect(failure(await call("flags.set", staging, ctx)).failure.code).toBe("WHOCALLS_READ_ONLY");
+    expect(failure(await call("cache.clear", {}, ctx)).failure.code).toBe("WHOCALLS_READ_ONLY");
+    expect(success(await call("flags.find", {}, ctx)).changed).toBe("no");
+    expect(success(await call("cache.clear", { dryRun: true }, ctx))).toMatchObject({
       changed: "no",
       message: "The cache would be cleared.",
     });
@@ -108,18 +104,14 @@ describe("registry.call, in pipeline order", () => {
 
   it("4 before 5: read-only is reported before allow", async () => {
     const result = failure(
-      await registry.call(
-        "flags.set",
-        staging,
-        operator({ readOnly: true, app: createApp("viewer") }),
-      ),
+      await call("flags.set", staging, operator({ readOnly: true, app: createApp("viewer") })),
     );
     expect(result.failure.code).toBe("WHOCALLS_READ_ONLY");
   });
 
   it("5. runs the registry's allow, with needs", async () => {
     const result = failure(
-      await registry.call("flags.set", staging, operator({ app: createApp("viewer") })),
+      await call("flags.set", staging, operator({ app: createApp("viewer") })),
     );
     expect(result.failure).toMatchObject({
       code: "WHOCALLS_NOT_ALLOWED",
@@ -131,13 +123,11 @@ describe("registry.call, in pipeline order", () => {
   it("5. runs the operation's allow after the registry's", async () => {
     const agent = { id: "a1", kind: "agent" as const };
     const ctx = operator({ actor: agent, confirmedByPerson: true });
-    expect(failure(await registry.call("keys.rotate", {}, ctx)).failure.needs).toBe(
+    expect(failure(await call("keys.rotate", {}, ctx)).failure.needs).toBe(
       "a person, not an agent",
     );
     const viewer = operator({ actor: agent, app: createApp("viewer") });
-    expect(failure(await registry.call("keys.rotate", {}, viewer)).failure.needs).toBe(
-      "the operator role",
-    );
+    expect(failure(await call("keys.rotate", {}, viewer)).failure.needs).toBe("the operator role");
   });
 
   it("5 before 6: a call that allow refuses never asks for approval", async () => {
@@ -152,7 +142,7 @@ describe("registry.call, in pipeline order", () => {
 
   it("6. requires approval when the predicate says so, with the approval URL", async () => {
     const ctx = operator();
-    const result = failure(await registry.call("flags.set", production, ctx));
+    const result = failure(await call("flags.set", production, ctx));
     expect(result.changed).toBe("no");
     expect(result.failure.code).toBe("WHOCALLS_APPROVAL_REQUIRED");
     expect(result.failure.approvalUrl).toMatch(
@@ -160,23 +150,23 @@ describe("registry.call, in pipeline order", () => {
     );
     expect(result.failure.fix).toContain(result.failure.approvalUrl);
     expect(ctx.app.store.flags[1]?.state).toBe("on");
-    expect(success(await registry.call("flags.set", staging, ctx)).changed).toBe("yes");
+    expect(success(await call("flags.set", staging, ctx)).changed).toBe("yes");
   });
 
   it("6. runs once with a grant bound to the operation, input hash and actor, and consumes it", async () => {
     const ctx = operator({ actor: { id: "agent-1", kind: "agent" } });
     const hash = new URL(
-      failure(await registry.call("flags.set", production, ctx)).failure.approvalUrl!,
+      failure(await call("flags.set", production, ctx)).failure.approvalUrl!,
     ).searchParams.get("input")!;
     ctx.app.grants.add(grantKey("flags.set", hash, "agent-2"));
-    expect(failure(await registry.call("flags.set", production, ctx)).failure.code).toBe(
+    expect(failure(await call("flags.set", production, ctx)).failure.code).toBe(
       "WHOCALLS_APPROVAL_REQUIRED",
     );
     ctx.app.grants.add(grantKey("flags.set", hash, "agent-1"));
-    expect(success(await registry.call("flags.set", production, ctx)).changed).toBe("yes");
+    expect(success(await call("flags.set", production, ctx)).changed).toBe("yes");
     expect(ctx.app.grants.size).toBe(1);
     const again = { ...production, state: "on" };
-    expect(failure(await registry.call("flags.set", again, ctx)).failure.code).toBe(
+    expect(failure(await call("flags.set", again, ctx)).failure.code).toBe(
       "WHOCALLS_APPROVAL_REQUIRED",
     );
   });
@@ -202,21 +192,20 @@ describe("registry.call, in pipeline order", () => {
 
   it("6. skips approval when a person confirmed, and requires it for approval: person", async () => {
     expect(
-      success(await registry.call("flags.set", production, operator({ confirmedByPerson: true })))
-        .changed,
+      success(await call("flags.set", production, operator({ confirmedByPerson: true }))).changed,
     ).toBe("yes");
-    expect(failure(await registry.call("keys.rotate", {}, operator())).failure.code).toBe(
+    expect(failure(await call("keys.rotate", {}, operator())).failure.code).toBe(
       "WHOCALLS_APPROVAL_REQUIRED",
     );
     expect(
-      success(await registry.call("keys.rotate", {}, operator({ confirmedByPerson: true }))).output,
+      success(await call("keys.rotate", {}, operator({ confirmedByPerson: true }))).output,
     ).toEqual({
       version: 2,
     });
   });
 
   it("8. turns report into the message", async () => {
-    const result = success(await registry.call("flags.set", staging, operator()));
+    const result = success(await call("flags.set", staging, operator()));
     expect(result).toMatchObject({
       ok: true,
       operation: "flags.set",
@@ -228,9 +217,7 @@ describe("registry.call, in pipeline order", () => {
   });
 
   it("8. keeps the message of unchanged() and reports changed: no", async () => {
-    const result = success(
-      await registry.call("flags.set", { ...staging, state: "on" }, operator()),
-    );
+    const result = success(await call("flags.set", { ...staging, state: "on" }, operator()));
     expect(result).toMatchObject({
       changed: "no",
       output: { flag: "checkout", state: "on" },
@@ -261,7 +248,7 @@ describe("registry.call, in pipeline order", () => {
   });
 
   it("returns a read without a message", async () => {
-    const result = success(await registry.call("flags.find", { query: "dark" }, operator()));
+    const result = success(await call("flags.find", { query: "dark" }, operator()));
     expect(result.message).toBeUndefined();
     expect(result.output).toEqual({
       flags: [{ environment: "production", flag: "dark-mode", state: "off" }],
@@ -273,7 +260,7 @@ describe("registry.call, in pipeline order", () => {
       ...registry.options,
       docs: (code) => `https://flags.example/errors/${code}`,
     });
-    const result = failure(await documented.call("flags.nope", {}, operator()));
+    const result = failure(await documented.call("flags.nope" as string, {}, operator()));
     expect(result.failure.docs).toBe("https://flags.example/errors/WHOCALLS_UNKNOWN_OPERATION");
   });
 });
@@ -377,9 +364,7 @@ describe("running handlers", () => {
     expect(failure(await single("write", thrown("no")).call("job.run", {}, ctx)).changed).toBe(
       "no",
     );
-    const notFound = failure(
-      await registry.call("flags.set", { ...staging, flag: "nope" }, operator()),
-    );
+    const notFound = failure(await call("flags.set", { ...staging, flag: "nope" }, operator()));
     expect(notFound).toMatchObject({
       changed: "no",
       failure: { code: "FLAG_NOT_FOUND", status: 404 },
@@ -403,7 +388,7 @@ describe("running handlers", () => {
 describe("ctx.call", () => {
   it("runs the nested operation through the pipeline, skipping only the exclusion", async () => {
     const ctx = operator({ caller: "mcp", confirmedByPerson: true });
-    success(await registry.call("flags.set", production, ctx));
+    success(await call("flags.set", production, ctx));
     expect(ctx.app.store.notices).toEqual(["checkout is off in production."]);
   });
 
@@ -528,7 +513,7 @@ describe("registry.list and registry.get", () => {
       "flags.export",
     ]);
     expect(lookups).toContain("flags.set");
-    const set = { environment: "staging", flag: "checkout", state: "off" };
+    const set = { environment: "staging", flag: "checkout", state: "off" } as const;
     expect(failure(await looked.call("flags.set", set, stranger)).failure.needs).toBe(
       "the flags section",
     );
@@ -599,5 +584,26 @@ describe("types", () => {
     }>();
     expectTypeOf<OperationOutput<R, "flags.set">>().toEqualTypeOf<Flag>();
     expectTypeOf<OperationOutput<R, "keys.rotate">>().toEqualTypeOf<{ version: number }>();
+  });
+});
+
+describe("registry.call by name", () => {
+  it("checks the input and types the output of a literal name", async () => {
+    const result = await registry.call("flags.set", staging, operator());
+    expectTypeOf(result).toEqualTypeOf<Result<Flag>>();
+    expectTypeOf(await registry.call("keys.rotate", {}, operator())).toEqualTypeOf<
+      Result<{ version: number }>
+    >();
+    // @ts-expect-error `mars` is not an environment
+    await registry.call("flags.set", { environment: "mars" }, operator());
+    // @ts-expect-error `flag` and `state` are missing
+    await registry.call("flags.set", { environment: "staging" }, operator());
+  });
+
+  it("takes any input for a name known only as a string", async () => {
+    const name: string = "flags.set";
+    const result = await registry.call(name, { environment: "mars" }, operator());
+    expectTypeOf(result).toEqualTypeOf<Result>();
+    expect(result.ok).toBe(false);
   });
 });

@@ -1,5 +1,7 @@
+import { outputSchemaOf } from "./adapter.ts";
 import {
   CATALOG_TOOLS,
+  mcpOutputSchema,
   toolHints,
   type ClientScan,
   type CliCommand,
@@ -14,7 +16,7 @@ import {
   type Operation,
   type Result,
 } from "./operation.ts";
-import { createRegistry, type Registry } from "./registry.ts";
+import { createRegistry, sortKeys, type Registry } from "./registry.ts";
 
 export type {
   ClientScan,
@@ -207,6 +209,21 @@ function toolShape(registry: Registry, tool: McpTool): Problem[] {
       fix: `Serve ${wrong.map((hint) => `${hint}: ${expected[hint]}`).join(", ")}.`,
     });
   }
+  const output = outputSchemaOf(op);
+  if (output) {
+    const wanted = JSON.stringify(mcpOutputSchema(output), sortKeys);
+    if (JSON.stringify(tool.outputSchema, sortKeys) !== wanted) {
+      problems.push({
+        code: "MCP_OUTPUT_SCHEMA_MISMATCH",
+        severity: "error",
+        caller: "mcp",
+        operation: op.name,
+        entry: tool.name,
+        why: `${tool.name} ${tool.outputSchema ? "serves an outputSchema that differs from" : "has no outputSchema, and"} the output of ${op.name}. The tool result's structured content is the whole Result, so a client validates it against that shape.`,
+        fix: `Serve the outputSchema \`createMcpServer\` makes for ${op.name}, from \`toolOf\`.`,
+      });
+    }
+  }
   const undescribed = Object.entries(tool.inputSchema.properties ?? {})
     .filter(([, schema]) => typeof schema.description !== "string" || !schema.description.trim())
     .map(([name]) => name);
@@ -363,6 +380,7 @@ export async function checkBoundary<App>(
     ...(approval ? { approval: { ...approval, check: () => false } } : {}),
   };
   delete settings.onCall;
+  // The probing copy keeps the typed `call`; adapters take the untyped registry.
   const probing = createRegistry(probed, settings);
   for (const op of probed) {
     if (op.kind === "read") continue;

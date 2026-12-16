@@ -5,6 +5,7 @@ import {
   HostFailure,
   hostStep,
   jsonSchemaOf,
+  outputSchemaOf,
   READ_ONLY_HEADER,
   refusal,
   type HostContext,
@@ -98,11 +99,12 @@ export function createHttpHandler<App>(
         fix: "Send `content-type: application/json`.",
       });
     }
-    const text = await readBody(request, maxBytes);
+    const limit = registry.get(name)?.http?.maxBytes ?? maxBytes;
+    const text = await readBody(request, limit);
     if (text === undefined) {
       return refuse(name, 413, {
         code: "WHOCALLS_BODY_TOO_LARGE",
-        why: `The request body is larger than ${maxBytes} bytes.`,
+        why: `The request body is larger than ${limit} bytes.`,
         fix: "Send a smaller input.",
       });
     }
@@ -123,7 +125,9 @@ export function createHttpHandler<App>(
     const result = called instanceof HostFailure ? called.result : called;
     return respond(
       result,
-      result.ok ? 200 : (result.failure.status ?? STATUS[result.failure.code] ?? 500),
+      result.ok
+        ? (registry.get(name)?.http?.status ?? 200)
+        : (result.failure.status ?? STATUS[result.failure.code] ?? 500),
     );
   }
 
@@ -171,6 +175,7 @@ function manifestEntry(op: Operation<never>): HttpManifestOperation {
     summary: op.summary,
     description: op.description,
     inputSchema: jsonSchemaOf(op),
+    outputSchema: outputSchemaOf(op),
     idempotent: op.idempotent,
     additive: op.additive,
     openWorld: op.openWorld,

@@ -94,6 +94,7 @@ describe("README examples", () => {
         "http.ts",
         "mcp.ts",
         "missing.ts",
+        "output.ts",
         "registry.ts",
         "remote.ts",
         "scan.ts",
@@ -290,11 +291,13 @@ describe("README claims", () => {
     expect(!refused.result?.ok && refused.result?.failure.code).toBe("WHOCALLS_APPROVAL_REQUIRED");
     expect((await run({}, [...set, "--yes"])).code).toBe(0);
     expect((await run({ CLAUDECODE: "1" }, [...set, "--yes"])).code).toBe(1);
-    const sneaky = await registry.call(
-      "flags.set",
-      { environment: "production", flag: "checkout", state: "off", approved: true },
-      { caller: "http", app: createApp(), user: { id: "maxi" } },
-    );
+    // A model can send a field the types do not list.
+    const smuggled = { environment: "production", flag: "checkout", state: "off", approved: true };
+    const sneaky = await registry.call("flags.set" as string, smuggled, {
+      caller: "http",
+      app: createApp(),
+      user: { id: "maxi" },
+    });
     expect(!sneaky.ok && sneaky.failure.code).toBe("WHOCALLS_APPROVAL_REQUIRED");
   });
 });

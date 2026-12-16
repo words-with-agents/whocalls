@@ -94,6 +94,11 @@ export interface OperationDefinition<App, Input, Output, Accepts = Input> {
   /** When to use it, its side effects and when it declines. CLI `--help` and the MCP tool description. */
   description: string;
   input: StandardSchemaV1<Accepts, Input> & StandardJSONSchemaV1<Accepts, Input>;
+  /**
+   * The schema of what `run` returns. It types the output, and MCP and HTTP publish it as
+   * `outputSchema`. It is a contract for callers: the registry does not validate the output against it.
+   */
+  output?: StandardSchemaV1<unknown, Output> & StandardJSONSchemaV1<unknown, Output>;
   run(input: Input, ctx: RunContext<App>): Output | Promise<Output>;
   /** One sentence on what happened, for people and models. Required for write and destructive. */
   report?(output: Output, input: Input): string;
@@ -116,6 +121,13 @@ export interface OperationDefinition<App, Input, Output, Accepts = Input> {
   /** `true` when it reaches outside the app, such as a third-party API; `false` when it stays inside. MCP serves it as `openWorldHint`. */
   openWorld?: boolean;
   mcp?: McpEntry<Output>;
+  /** This operation's HTTP route. Not with `exclude.http`. */
+  http?: {
+    /** Largest request body in bytes for this route, in place of the handler's `maxBytes`. */
+    maxBytes?: number;
+    /** The status of a successful call, 200 to 299. Defaults to 200; 202 fits an operation that only queues work. */
+    status?: number;
+  };
   cli?: CliEntry<Output>;
   /** Reason per caller that does not get this operation. */
   exclude?: Partial<Record<Caller, string>>;

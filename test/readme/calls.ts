@@ -30,7 +30,8 @@ export const missingFlag = await registry.call(
   { environment: "staging", flag: "nope", state: "on" },
   person,
 );
-export const badInput = await registry.call("flags.set", { environment: "dev" }, person);
+// A model's input is not checked by the types, so a name typed as a string takes any input.
+export const badInput = await registry.call("flags.set" as string, { environment: "dev" }, person);
 
 // No signed-in user, so `allow` refuses the write.
 export const notAllowed = await registry.call("cache.clear", {}, { caller: "http", app });

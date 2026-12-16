@@ -55,7 +55,18 @@ export interface RegistryOptions<App = unknown> {
 export interface Registry<App = unknown, Ops extends readonly Operation[] = readonly Operation[]> {
   readonly operations: Ops;
   readonly options: RegistryOptions<App>;
-  call(name: string, input: unknown, ctx: CallContext<App>): Promise<Result>;
+  /** A literal operation name checks the input and types the output. */
+  call<const Name extends Ops[number]["name"]>(
+    name: Name,
+    input: InputMap<Ops>[Name],
+    ctx: CallContext<App>,
+  ): Promise<Result<OutputMap<Ops>[Name]>>;
+  /** A name known only as a `string` takes any input. */
+  call<Name extends string>(
+    name: Name & ([string] extends [Name] ? unknown : never),
+    input: unknown,
+    ctx: CallContext<App>,
+  ): Promise<Result>;
   /** The operations served to `ctx.caller` that `allow` permits without input. */
   list(ctx: CallContext<App>): Promise<Operation<App>[]>;
   /** The operations served to `ctx.caller` that `list` leaves out, each with what the caller needs for it. */
@@ -81,6 +92,15 @@ export type OperationInput<R, Name extends OperationName<R>> = NonNullable<
 export type OperationOutput<R, Name extends OperationName<R>> = Awaited<
   ReturnType<Extract<RegistryOperation<R>, { name: Name }>["run"]>
 >;
+
+// By name, so a `Registry` with the default operations resolves to plain `unknown` and a typed
+// registry stays assignable to it.
+type InputMap<Ops extends readonly Operation[]> = {
+  [O in Ops[number] as O["name"]]: NonNullable<O["input"]["~standard"]["types"]>["input"];
+};
+type OutputMap<Ops extends readonly Operation[]> = {
+  [O in Ops[number] as O["name"]]: Awaited<ReturnType<O["run"]>>;
+};
 
 type AppOf<Ops extends readonly Operation[]> = Ops[number] extends {
   run(input: never, ctx: RunContext<infer App>): unknown;
@@ -303,7 +323,9 @@ export function createRegistry<const Ops extends readonly Operation[]>(
   return {
     operations,
     options,
-    call: (name, input, ctx) => call(name, input, ctx),
+    // The pipeline validates the input the overload types, so its result is the typed one.
+    call: ((name: string, input: unknown, ctx: CallContext<App>) =>
+      call(name, input, ctx)) as Registry<App, Ops>["call"],
     async list(ctx) {
       return (await verdicts(ctx)).flatMap(([op, verdict]) => (verdict === true ? [op] : []));
     },
@@ -356,7 +378,7 @@ export async function hashInput(operation: string, input: unknown): Promise<stri
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function sortKeys(_key: string, value: unknown): unknown {
+export function sortKeys(_key: string, value: unknown): unknown {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
   return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
@@ -429,6 +451,22 @@ function assertDefinitions(
       fail(
         "the input schema needs `~standard.validate` and `~standard.jsonSchema`: a Standard Schema that also implements Standard JSON Schema.",
       );
+    }
+    if (op.output && !isJsonSchemaOutput(op.output)) {
+      fail("the output schema needs `~standard.jsonSchema.output`: a Standard JSON Schema.");
+    }
+    if (op.http) {
+      const { maxBytes, status } = op.http;
+      if (op.exclude?.http !== undefined) {
+        fail("it has both an `http` entry and `exclude.http`; keep one.");
+      }
+      if (maxBytes !== undefined && !(Number.isInteger(maxBytes) && maxBytes > 0)) {
+        fail(`http.maxBytes ${maxBytes} is not a positive whole number of bytes.`);
+      }
+      // A status outside 2xx would tell an HTTP client that a successful call failed.
+      if (status !== undefined && !(Number.isInteger(status) && status >= 200 && status <= 299)) {
+        fail(`http.status ${status} is not a success status, 200 to 299.`);
+      }
     }
     for (const [caller, reason] of Object.entries(op.exclude ?? {})) {
       // A built-in caller is fine unserved: one operation list feeds registries with different callers.
@@ -505,6 +543,11 @@ function assertDefinitions(
       );
     }
   }
+}
+
+function isJsonSchemaOutput(schema: unknown): boolean {
+  const standard = (schema as { "~standard"?: { jsonSchema?: { output?: unknown } } })["~standard"];
+  return typeof standard?.jsonSchema?.output === "function";
 }
 
 function isStandardSchema(schema: unknown): boolean {

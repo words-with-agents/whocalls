@@ -25,6 +25,11 @@ export function jsonSchemaOf(op: Operation<never>): Record<string, unknown> {
   return op.input["~standard"].jsonSchema.input({ target: "draft-2020-12" });
 }
 
+/** The output's JSON Schema as written, or `undefined` for an operation with no `output`. */
+export function outputSchemaOf(op: Operation<never>): Record<string, unknown> | undefined {
+  return op.output?.["~standard"].jsonSchema.output({ target: "draft-2020-12" });
+}
+
 /**
  * The call context from the host's. The types keep `caller` and `confirmedByPerson` out of a
  * host context, but a cast or plain JavaScript can still return them, so they go here too.

@@ -160,7 +160,8 @@ export function createRemoteRegistry<App = undefined>(
       version: options.manifest.version,
       callers: options.callers,
     },
-    call,
+    // The remote validates and answers the output the manifest promised; the operations here are untyped stubs.
+    call: call,
     async list(ctx) {
       return served((await manifestFor(ctx)).operations, ctx.caller).map(({ op }) => op);
     },
@@ -177,7 +178,7 @@ export function createRemoteRegistry<App = undefined>(
 /** An operation the adapters can serve: the remote's definition, with an input that passes everything to the remote. */
 function operationOf<App>(entry: HttpManifestOperation): Operation<App> {
   // Field by field, so `needs` of a denied entry, which is about one caller, stays out.
-  const { name, kind, summary, description, inputSchema } = entry;
+  const { name, kind, summary, description, inputSchema, outputSchema } = entry;
   const schema = () => inputSchema;
   return {
     name,
@@ -201,6 +202,16 @@ function operationOf<App>(entry: HttpManifestOperation): Operation<App> {
         jsonSchema: { input: schema, output: schema },
       },
     },
+    ...(outputSchema && {
+      output: {
+        "~standard": {
+          version: 1,
+          vendor: "whocalls-remote",
+          validate: (value) => ({ value }),
+          jsonSchema: { input: () => outputSchema, output: () => outputSchema },
+        },
+      },
+    }),
     run: () => {
       throw new Error(`${name} runs in the remote process; call it through the registry.`);
     },

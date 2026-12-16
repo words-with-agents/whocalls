@@ -117,13 +117,13 @@ describe("POST <base>/<operation>", () => {
     const slow = createHttpHandler(
       {
         ...registry,
-        call: async (name) => ({
+        call: (async (name: string): Promise<Result> => ({
           ok: false,
           operation: name,
           changed: "unknown",
           failure: { code: "WHOCALLS_TIMEOUT", why: "took too long" },
           durationMs: 5,
-        }),
+        })) as typeof registry.call,
       },
       { context: () => ({ app: createApp() }) },
     );

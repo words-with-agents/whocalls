@@ -7,11 +7,12 @@ import {
   hostStep,
   isRecord,
   jsonSchemaOf,
+  outputSchemaOf,
   refusal,
   type HostContext,
 } from "./adapter.ts";
 import { mcpSurface, type SurfaceEntry } from "./check.ts";
-import { CATALOG_TOOLS, toolHints, type McpTool } from "./interfaces.ts";
+import { CATALOG_TOOLS, mcpOutputSchema, toolHints, type McpTool } from "./interfaces.ts";
 import {
   OperationDefinitionError,
   type CallContext,
@@ -284,6 +285,7 @@ export function createMcpServer<App>(
         summary,
         description: descriptionOf(found),
         inputSchema: inputSchemaOf(found),
+        ...outputSchema(found),
       });
     }
 
@@ -542,6 +544,7 @@ export function toolOf(op: Operation<never>): McpTool | undefined {
     title,
     description: descriptionOf(op),
     inputSchema: inputSchemaOf(op),
+    ...outputSchema(op),
     annotations: { title, ...toolHints(op) },
   };
 }
@@ -711,6 +714,11 @@ function statusOf(response: JsonRpcResponse, modern: boolean): number {
 
 function json(status: number, body: JsonRpcResponse): Response {
   return Response.json(body, { status });
+}
+
+function outputSchema(op: Operation<never>): { outputSchema?: McpTool["outputSchema"] } {
+  const output = outputSchemaOf(op);
+  return output ? { outputSchema: mcpOutputSchema(output) } : {};
 }
 
 function inputSchemaOf(op: Operation<never>): McpTool["inputSchema"] {

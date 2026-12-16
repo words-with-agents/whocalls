@@ -221,6 +221,49 @@ export default { fetch: (request: Request) => handler.fetch(request) };
 
 `POST /operations/<name>` takes the input as JSON and always answers with the `Result`. `GET /operations` lists the operations the caller may use, with their JSON Schemas. A browser request from another origin gets 403, and so does a form post, which cannot send `content-type: application/json`.
 
+An operation can declare the shape of its result and tune its route:
+
+<!-- example: output.ts -->
+
+```ts
+import { toStandardJsonSchema } from "@valibot/to-json-schema";
+import { createRegistry, defineOperation } from "whocalls";
+import * as v from "valibot";
+
+const operation = defineOperation();
+
+const exportFlags = operation({
+  name: "flags.export",
+  kind: "write",
+  description: "Starts an export of every flag and returns its id. It does not wait for the file.",
+  input: toStandardJsonSchema(v.object({ format: v.picklist(["csv", "json"]) })),
+  // The handler's return type is this schema's type, and MCP and HTTP publish the schema.
+  output: toStandardJsonSchema(v.object({ id: v.string(), position: v.number() })),
+  // The export is only queued, so a success answers 202, and the body is an input of its own size.
+  http: { status: 202, maxBytes: 256 },
+  run: () => ({ id: "export-1", position: 1 }),
+  report: (output) => `Queued ${output.id}.`,
+  mcp: { tool: "export_flags", title: "Export flags" },
+});
+
+export const registry = createRegistry([exportFlags], {
+  name: "flags",
+  version: "1.0.0",
+  callers: ["mcp", "http"],
+});
+
+// A literal name checks the input and types the output: `result.output.id` is a string.
+export const queued = await registry.call(
+  "flags.export",
+  { format: "csv" },
+  { caller: "http", app: undefined },
+);
+```
+
+`output` is a Standard JSON Schema of what the handler returns. It types the handler and the `Result`, and `registry.call` with a literal name checks the input and returns `Result<Output>`; with a name that is only a `string` it takes any input. The schema is a contract for callers, not a check: the registry does not validate the output, and a handler that returns another shape still succeeds. MCP serves it as the tool's `outputSchema`, written for the `structuredContent` the tool returns, which is the whole `Result` and not just `output`, and the HTTP manifest carries the schema as it is in `outputSchema`. `checkInterfaces` reports `MCP_OUTPUT_SCHEMA_MISMATCH` for a hand-written tool whose `outputSchema` differs from `toolOf(operation).outputSchema`.
+
+`http.status` is the status of a successful call, 200 to 299, and `http.maxBytes` replaces the handler's `maxBytes` for that route. Neither goes with `exclude.http`. The typed client and a remote registry take any status with a `Result` body as it comes.
+
 ### Typed client in a UI
 
 <!-- example: client.ts -->
@@ -442,7 +485,8 @@ export const missingFlag = await registry.call(
   { environment: "staging", flag: "nope", state: "on" },
   person,
 );
-export const badInput = await registry.call("flags.set", { environment: "dev" }, person);
+// A model's input is not checked by the types, so a name typed as a string takes any input.
+export const badInput = await registry.call("flags.set" as string, { environment: "dev" }, person);
 
 // No signed-in user, so `allow` refuses the write.
 export const notAllowed = await registry.call("cache.clear", {}, { caller: "http", app });
@@ -737,19 +781,20 @@ export const { problems } = checkInterfaces(registry, {
 
 These are the problem codes:
 
-| Code                       | Severity | Meaning                                                                                                       |
-| -------------------------- | -------- | ------------------------------------------------------------------------------------------------------------- |
-| `MISSING`                  | error    | An operation is neither reachable nor excluded on a caller the registry serves.                               |
-| `EXCLUDED_BUT_SERVED`      | error    | An interface serves an operation the registry excludes for it.                                                |
-| `UNKNOWN_ENTRY`            | error    | An interface serves a tool, command, route or action that maps to no operation and has no reason.             |
-| `UNKNOWN_OPERATION`        | error    | An entry names an operation the registry does not have.                                                       |
-| `NO_SURFACE`               | error    | The registry serves a caller and the check got no surface for it.                                             |
-| `MULTI_OPERATION_ACTION`   | warning  | A UI action reaches several writes, which suggests a missing job.                                             |
-| `MCP_HINT_MISMATCH`        | error    | A tool's `readOnlyHint`, `destructiveHint`, `idempotentHint` or `openWorldHint` disagrees with its operation. |
-| `MCP_UNDESCRIBED_PROPERTY` | warning  | A top-level input property of a tool has no description.                                                      |
-| `MCP_TOO_MANY_TOOLS`       | warning  | The server lists more than 30 tools.                                                                          |
-| `HANDLER_RAN`              | error    | From `checkBoundary`: a handler ran for a context that `allow` refuses.                                       |
-| `NOT_REACHED`              | warning  | From `checkBoundary`: the probe's input failed validation, so `allow` was never reached.                      |
+| Code                         | Severity | Meaning                                                                                                       |
+| ---------------------------- | -------- | ------------------------------------------------------------------------------------------------------------- |
+| `MISSING`                    | error    | An operation is neither reachable nor excluded on a caller the registry serves.                               |
+| `EXCLUDED_BUT_SERVED`        | error    | An interface serves an operation the registry excludes for it.                                                |
+| `UNKNOWN_ENTRY`              | error    | An interface serves a tool, command, route or action that maps to no operation and has no reason.             |
+| `UNKNOWN_OPERATION`          | error    | An entry names an operation the registry does not have.                                                       |
+| `NO_SURFACE`                 | error    | The registry serves a caller and the check got no surface for it.                                             |
+| `MULTI_OPERATION_ACTION`     | warning  | A UI action reaches several writes, which suggests a missing job.                                             |
+| `MCP_HINT_MISMATCH`          | error    | A tool's `readOnlyHint`, `destructiveHint`, `idempotentHint` or `openWorldHint` disagrees with its operation. |
+| `MCP_OUTPUT_SCHEMA_MISMATCH` | error    | A tool's `outputSchema` is missing or differs from the one its operation's `output` makes.                    |
+| `MCP_UNDESCRIBED_PROPERTY`   | warning  | A top-level input property of a tool has no description.                                                      |
+| `MCP_TOO_MANY_TOOLS`         | warning  | The server lists more than 30 tools.                                                                          |
+| `HANDLER_RAN`                | error    | From `checkBoundary`: a handler ran for a context that `allow` refuses.                                       |
+| `NOT_REACHED`                | warning  | From `checkBoundary`: the probe's input failed validation, so `allow` was never reached.                      |
 
 Pass `mcpToolList: checkMcpToolList` from [is-mcp-ok](https://github.com/words-with-agents/is-mcp-ok) in the options to add its findings.
 

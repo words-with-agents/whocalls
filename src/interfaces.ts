@@ -50,6 +50,53 @@ export interface McpTool {
   _meta?: Record<string, unknown>;
 }
 
+/**
+ * The `outputSchema` of a tool whose operation declares an output. The tool's `structuredContent`
+ * is the whole `Result`, so the schema describes it, with the operation's output inside, or a strict
+ * client rejects every call.
+ */
+export function mcpOutputSchema(
+  output: Record<string, unknown>,
+): NonNullable<McpTool["outputSchema"]> {
+  // A nested `$schema` is invalid, and `$defs` keep resolving from the root where `#/$defs/x` points.
+  const { $schema: _dialect, $defs, ...schema } = output;
+  const common = {
+    operation: { type: "string" },
+    durationMs: { type: "number" },
+  };
+  return {
+    type: "object",
+    oneOf: [
+      {
+        type: "object",
+        properties: {
+          ok: { const: true },
+          ...common,
+          changed: { enum: ["yes", "no"] },
+          output: schema,
+          message: { type: "string" },
+        },
+        required: ["ok", "operation", "changed", "output", "durationMs"],
+      },
+      {
+        type: "object",
+        properties: {
+          ok: { const: false },
+          ...common,
+          changed: { enum: ["no", "unknown"] },
+          failure: {
+            type: "object",
+            properties: { code: { type: "string" }, why: { type: "string" } },
+            required: ["code", "why"],
+          },
+        },
+        required: ["ok", "operation", "changed", "failure", "durationMs"],
+      },
+    ],
+    ...($defs === undefined ? {} : { $defs }),
+  };
+}
+
 /** A CLI command and the operation it runs, as `cliSurface` reads them. */
 export interface CliCommand {
   command: string[];
@@ -72,6 +119,8 @@ export interface HttpManifestOperation {
   description: string;
   /** Standard JSON Schema of the input, target `draft-2020-12`. */
   inputSchema: Record<string, unknown>;
+  /** Standard JSON Schema of `output`, target `draft-2020-12`, when the operation declares one. */
+  outputSchema?: Record<string, unknown>;
   idempotent?: boolean;
   additive?: true;
   openWorld?: boolean;
