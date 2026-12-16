@@ -109,7 +109,7 @@ export function createRemoteRegistry<App = undefined>(
       failure,
       durationMs: Math.round(performance.now() - started),
     });
-    const waited = op.longRunning ? undefined : limit;
+    const waited = ctx.timeoutMs ?? (op.longRunning ? undefined : limit);
     const timeout = waited === undefined ? undefined : AbortSignal.timeout(waited);
     const signals = [ctx.signal, timeout].filter((signal) => signal !== undefined);
     const headers = await headersFor({

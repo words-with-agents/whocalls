@@ -3,8 +3,11 @@
 // reading of an HTTP answer.
 import type { CallContext, Caller, Failure, Operation, Result } from "./operation.ts";
 
-/** What the host knows about the caller. The adapter sets `caller`, and only the CLI prompt sets `confirmedByPerson`. */
-export type HostContext<App = unknown> = Omit<CallContext<App>, "caller" | "confirmedByPerson">;
+/** What the host knows about the caller. The adapter sets `caller`, and only the CLI sets `confirmedByPerson` and `timeoutMs`. */
+export type HostContext<App = unknown> = Omit<
+  CallContext<App>,
+  "caller" | "confirmedByPerson" | "timeoutMs"
+>;
 
 /** The header a UI sends so its calls count as the `ui` caller. */
 export const CALLER_HEADER = "whocalls-caller";
@@ -59,8 +62,8 @@ export function outputSchemaOf(op: Operation<never>): Record<string, unknown> | 
 }
 
 /**
- * The call context from the host's. The types keep `caller` and `confirmedByPerson` out of a
- * host context, but a cast or plain JavaScript can still return them, so they go here too.
+ * The call context from the host's. The types keep `caller`, `confirmedByPerson` and `timeoutMs`
+ * out of a host context, but a cast or plain JavaScript can still return them, so they go here too.
  */
 export function callContext<App>(
   host: HostContext<App>,
@@ -69,6 +72,7 @@ export function callContext<App>(
 ): CallContext<App> {
   const ctx: CallContext<App> = { ...host, caller };
   delete ctx.confirmedByPerson;
+  delete ctx.timeoutMs;
   const joined = host.signal ?? signal;
   if (joined) ctx.signal = joined;
   return ctx;

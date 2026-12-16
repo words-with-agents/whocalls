@@ -12,6 +12,8 @@ export interface CallContext<App = unknown> {
   actor?: { id: string; kind: "agent" | "program"; name?: string };
   readOnly?: boolean;
   signal?: AbortSignal;
+  /** Stops this call after this many milliseconds, in place of every other limit. Only the CLI's `--timeout` sets it. */
+  timeoutMs?: number;
   /** Set only by an adapter that asked a person directly, such as the CLI prompt in a terminal. */
   confirmedByPerson?: boolean;
 }
@@ -86,6 +88,8 @@ export interface CliEntry<Output = unknown> {
   default?: true;
   /** What a successful call prints, in place of the message or the output as JSON. `--json` still prints the `Result`. */
   format?(output: Output): string;
+  /** The exit code of a successful call whose answer means "no", such as 1 for a check that found nothing linked. Defaults to 0. */
+  exitCode?(output: Output): number;
 }
 
 // A method signature keeps the parameter bivariant, so an operation with a typed input still
