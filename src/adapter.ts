@@ -1,0 +1,77 @@
+// What the CLI, MCP and HTTP adapters share: the host's context, the failures an adapter makes
+// itself, and the rule for requests from a browser.
+import type { CallContext, Caller, Failure, Operation, Result } from "./operation.ts";
+
+/** What the host knows about the caller. The adapter sets `caller`, and only the CLI prompt sets `confirmedByPerson`. */
+export type HostContext<App = unknown> = Omit<CallContext<App>, "caller" | "confirmedByPerson">;
+
+/** The header a UI sends so its calls count as the `ui` caller. */
+export const CALLER_HEADER = "whocalls-caller";
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** A failure the adapter answers with itself, before any handler runs. */
+export function refusal(operation: string, failure: Failure): Result {
+  return { ok: false, operation, changed: "no", failure, durationMs: 0 };
+}
+
+/** The input's JSON Schema, as every interface publishes it. */
+export function jsonSchemaOf(op: Operation<never>): Record<string, unknown> {
+  return op.input["~standard"].jsonSchema.input({ target: "draft-2020-12" });
+}
+
+/**
+ * The call context from the host's. The types keep `caller` and `confirmedByPerson` out of a
+ * host context, but a cast or plain JavaScript can still return them, so they go here too.
+ */
+export function callContext<App>(
+  host: HostContext<App>,
+  caller: Caller,
+  signal: AbortSignal | undefined,
+): CallContext<App> {
+  const ctx: CallContext<App> = { ...host, caller };
+  delete ctx.confirmedByPerson;
+  const joined = host.signal ?? signal;
+  if (joined) ctx.signal = joined;
+  return ctx;
+}
+
+/** A step that ran host code (`context`, `allow`, `approval`) and threw. */
+export class HostFailure {
+  readonly result: Result;
+
+  constructor(operation: string) {
+    this.result = refusal(operation, {
+      code: "WHOCALLS_HOST_FAILED",
+      why: `The host failed before ${operation || "the request"} could run: its context, allow or approval check threw.`,
+      fix: "This is a bug in the host, not in the call. Its error is not shown because it may hold secrets; check the host's logs.",
+    });
+  }
+}
+
+/** Runs a step that calls host code. Any throw becomes a `HostFailure`, without its message. */
+export async function hostStep<T>(
+  operation: string,
+  step: () => T | Promise<T>,
+): Promise<T | HostFailure> {
+  try {
+    return await step();
+  } catch {
+    // The message reaches the caller, and a host error may carry a token or a query.
+    return new HostFailure(operation);
+  }
+}
+
+/** The `Origin` of a browser request from a site that is neither the server's own nor in `origins`. */
+export function foreignOrigin(
+  request: Request,
+  origins: readonly string[] = [],
+): string | undefined {
+  const origin = request.headers.get("origin");
+  if (origin === null || origin === new URL(request.url).origin || origins.includes(origin)) {
+    return undefined;
+  }
+  return origin;
+}

@@ -30,7 +30,11 @@ function write(name: string, extra: Partial<Operation> = {}): Operation {
   return read(name, { kind: "write", report: () => "Wrote it.", ...extra });
 }
 
-const options: RegistryOptions = { name: "tool", callers: ["cli", "mcp", "http"] };
+const options: RegistryOptions = {
+  name: "tool",
+  version: "1.0.0",
+  callers: ["cli", "mcp", "http"],
+};
 
 function definitionError(operations: Operation[], registryOptions: RegistryOptions = options) {
   try {
@@ -83,6 +87,7 @@ describe("createRegistry", () => {
     expect(() =>
       createRegistry([read("a.b"), read("a.c", { cli: { command: ["a", "b"] } })], {
         name: "tool",
+        version: "1.0.0",
         callers: ["mcp"],
       }),
     ).not.toThrow();
@@ -108,7 +113,11 @@ describe("createRegistry", () => {
 
   it("accepts an operation without mcp when the registry does not serve MCP", () => {
     expect(() =>
-      createRegistry([read("a.b", { mcp: undefined })], { name: "tool", callers: ["cli"] }),
+      createRegistry([read("a.b", { mcp: undefined })], {
+        name: "tool",
+        version: "1.0.0",
+        callers: ["cli"],
+      }),
     ).not.toThrow();
   });
 
@@ -159,9 +168,23 @@ describe("createRegistry", () => {
     );
   });
 
-  it("rejects an exclude naming a caller the registry does not serve", () => {
-    expect(definitionError([read("a.b", { exclude: { ui: "No screen." } })]).message).toMatch(
-      /exclude names "ui", a caller the registry does not serve/,
+  it("rejects an exclude naming a caller that is neither built in nor served", () => {
+    expect(definitionError([read("a.b", { exclude: { kiosk: "No screen." } })]).message).toMatch(
+      /exclude names "kiosk", a caller the registry does not serve/,
+    );
+  });
+
+  it("accepts an exclude for a built-in caller the registry does not serve", () => {
+    // One operation list feeds a registry that serves MCP and one that serves only the CLI.
+    const local = read("a.b", { mcp: undefined, exclude: { mcp: "Runs on the machine only." } });
+    expect(() =>
+      createRegistry([local], { name: "tool", version: "1.0.0", callers: ["cli"] }),
+    ).not.toThrow();
+  });
+
+  it.each(["read", "destructive"] as const)("rejects additive on a %s operation", (kind) => {
+    expect(definitionError([write("a.b", { kind, additive: true })]).message).toMatch(
+      new RegExp(`additive applies to a write; a ${kind} operation`),
     );
   });
 

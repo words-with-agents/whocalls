@@ -48,7 +48,7 @@ describe("dist", () => {
       `import { createRegistry, defineOperation } from "${pathToFileURL(join(process.cwd(), "dist/index.mjs")).href}";
 const input = { "~standard": { version: 1, vendor: "test", validate: (value) => ({ value }), jsonSchema: { input: () => ({ type: "object" }), output: () => ({ type: "object" }) } } };
 const ping = defineOperation()({ name: "net.ping", kind: "read", description: "Pings.", input, run: () => "pong", mcp: { tool: "ping", title: "Ping" } });
-export const registry = createRegistry([ping], { name: "net", callers: ["cli", "mcp"] });
+export const registry = createRegistry([ping], { name: "net", version: "1.0.0", callers: ["cli", "mcp"] });
 `,
     );
     const { stdout } = await promisify(execFile)("node", ["dist/bin.mjs", module, "--json"]);

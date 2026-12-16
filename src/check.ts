@@ -75,9 +75,9 @@ export interface CheckOptions {
 const MAX_TOOLS = 30;
 
 const SURFACE_SOURCE: Record<string, string> = {
-  mcp: "mcpSurface(registry, await server.listTools())",
-  cli: "cliSurface(cli.commands())",
-  http: "httpSurface(manifest), with the manifest from GET <base>",
+  mcp: "server.surface()",
+  cli: "cli.surface()",
+  http: "http.surface()",
   ui: "uiSurface(scan), with the scan from whocallsUi or scanClientCalls",
 };
 
@@ -249,7 +249,7 @@ function toolList(entries: SurfaceEntry[], options: CheckOptions): Problem[] {
   return problems;
 }
 
-/** Entries from a `tools/list` result. A tool reaches its operation and every operation whose `via` names it. */
+/** Entries from a `tools/list` result, for a hand-written server; `server.surface()` makes them for `createMcpServer`. A tool reaches its operation and every operation whose `via` names it. */
 export function mcpSurface(registry: Registry, tools: McpTool[]): SurfaceEntry[] {
   const catalog = registry.operations.filter((op) => op.mcp && "catalog" in op.mcp);
   return tools.map((tool): SurfaceEntry => {
@@ -281,7 +281,7 @@ export function mcpSurface(registry: Registry, tools: McpTool[]): SurfaceEntry[]
   });
 }
 
-/** Entries from `cli.commands()`. */
+/** Entries from a hand-written CLI's commands; `cli.surface()` makes them for a `createCli` CLI. */
 export function cliSurface(commands: CliCommand[]): SurfaceEntry[] {
   return commands.map(({ command, operation }) => ({
     id: command.join(" "),

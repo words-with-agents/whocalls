@@ -19,13 +19,14 @@ export interface McpToolAnnotations {
 
 /** The hints a tool for `op` serves: what the MCP server sends and what the check expects. */
 export function toolHints(
-  op: Pick<Operation, "kind" | "idempotent">,
+  op: Pick<Operation, "kind" | "idempotent" | "additive">,
 ): Pick<McpToolAnnotations, "readOnlyHint" | "destructiveHint" | "idempotentHint"> {
   // The specification gives destructive and idempotent hints meaning only when readOnlyHint is false.
   if (op.kind === "read") return { readOnlyHint: true };
   return {
     readOnlyHint: false,
-    destructiveHint: op.kind === "destructive",
+    // MCP calls an update destructive unless it only adds, so a write that sets a value is one.
+    destructiveHint: !(op.kind === "write" && op.additive === true),
     idempotentHint: op.idempotent ?? false,
   };
 }
@@ -46,7 +47,7 @@ export interface McpTool {
   _meta?: Record<string, unknown>;
 }
 
-/** A CLI command and the operation it runs, as `cli.commands()` returns them. */
+/** A CLI command and the operation it runs, as `cliSurface` reads them. */
 export interface CliCommand {
   command: string[];
   operation: string;

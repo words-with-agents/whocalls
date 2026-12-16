@@ -41,7 +41,7 @@ const tools: McpTool[] = [
   {
     name: "set_flag",
     inputSchema: described("environment", "flag", "state"),
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   },
   catalogTool("search_operations", true),
   catalogTool("describe_operation", true),
@@ -188,7 +188,7 @@ describe("checkInterfaces", () => {
   it("NO_SURFACE: a served caller without a surface", () => {
     const { problems } = checkInterfaces(registry, surfaces({ http: undefined }));
     expect(codes(problems)).toEqual([["NO_SURFACE", "http", undefined]]);
-    expect(problems[0]?.fix).toMatch(/httpSurface\(manifest\)/);
+    expect(problems[0]?.fix).toMatch(/http\.surface\(\)/);
   });
 
   it("MULTI_OPERATION_ACTION: a UI action that writes through several operations", () => {
@@ -215,8 +215,8 @@ describe("checkInterfaces", () => {
       expect.objectContaining({
         code: "MCP_HINT_MISMATCH",
         operation: "flags.set",
-        why: "set_flag says destructiveHint: true, idempotentHint: false, and flags.set is a write, idempotent operation.",
-        fix: "Serve destructiveHint: false, idempotentHint: true.",
+        why: "set_flag says idempotentHint: false, and flags.set is a write, idempotent operation.",
+        fix: "Serve idempotentHint: true.",
       }),
     ]);
     const unmarked = tools.map((tool) =>

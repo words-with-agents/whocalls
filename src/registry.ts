@@ -32,6 +32,8 @@ export interface CallEvent {
 export interface RegistryOptions<App = unknown> {
   /** The tool's name: the CLI binary, the MCP server name. */
   name: string;
+  /** The tool's version: `--version` on the CLI, `serverInfo` on MCP. */
+  version: string;
   /** The interfaces this tool serves. An operation must be reachable or excluded on each. */
   callers: Caller[];
   /** Runs before every operation's own `allow`. */
@@ -247,7 +249,17 @@ export function createRegistry<const Ops extends readonly Operation[]>(
 
     const kept = raw instanceof Unchanged ? raw : undefined;
     const output: unknown = kept ? kept.output : raw;
-    const message = kept?.message ?? op.report?.(output, value);
+    let message: string | undefined;
+    try {
+      message = kept?.message ?? op.report?.(output, value);
+    } catch (error) {
+      // The handler already ran, so a throwing report must not read as "nothing changed".
+      return fail(writesNothing || kept ? "no" : "unknown", {
+        code: "WHOCALLS_FAILED",
+        why: `${name} ran, and its report failed: ${error instanceof Error ? error.message : String(error)}`,
+        fix: "Check what it changed before calling again.",
+      });
+    }
     return {
       ok: true,
       operation: name,
@@ -346,6 +358,7 @@ const NAME = /^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+$/;
 const SNAKE_CASE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
 const STRENGTH: Record<Kind, number> = { read: 0, write: 1, destructive: 2 };
 const CATALOG_TOOL_NAMES = new Set<string>(Object.values(CATALOG_TOOLS));
+const BUILT_IN_CALLERS = new Set<Caller>(["cli", "mcp", "http", "ui"]);
 
 function assertDefinitions(
   operations: readonly Operation<never>[],
@@ -379,10 +392,14 @@ function assertDefinitions(
       );
     }
     for (const [caller, reason] of Object.entries(op.exclude ?? {})) {
-      if (!served.has(caller))
+      // A built-in caller is fine unserved: one operation list feeds registries with different callers.
+      if (!served.has(caller) && !BUILT_IN_CALLERS.has(caller))
         fail(`exclude names "${caller}", a caller the registry does not serve.`);
       if (!reason?.trim())
         fail(`exclude.${caller} needs a reason: why, and where to do it instead.`);
+    }
+    if (op.additive && op.kind !== "write") {
+      fail(`additive applies to a write; a ${op.kind} operation cannot set it.`);
     }
     if (op.approval && !options.approval) {
       fail("approval needs the registry's `approval.check` to confirm grants.");

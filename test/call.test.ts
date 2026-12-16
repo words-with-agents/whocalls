@@ -238,6 +238,28 @@ describe("registry.call, in pipeline order", () => {
     });
   });
 
+  it("8. a report that throws fails, and says the write may have changed something", async () => {
+    const operation = defineOperation<App>();
+    const add = operation({
+      name: "notes.add",
+      kind: "write",
+      description: "Adds a note to the flag log.",
+      input: toStandardJsonSchema(v.object({})),
+      run: (_input, ctx) => {
+        ctx.app.store.notices.push("added");
+        return { added: true };
+      },
+      report: () => {
+        throw new Error("no template");
+      },
+    });
+    const notes = createRegistry([add], { name: "notes", version: "1.0.0", callers: ["cli"] });
+    const ctx = operator();
+    const result = failure(await notes.call("notes.add", {}, ctx));
+    expect(result).toMatchObject({ changed: "unknown", failure: { code: "WHOCALLS_FAILED" } });
+    expect(ctx.app.store.notices).toEqual(["added"]);
+  });
+
   it("returns a read without a message", async () => {
     const result = success(await registry.call("flags.find", { query: "dark" }, operator()));
     expect(result.message).toBeUndefined();
@@ -277,7 +299,7 @@ describe("running handlers", () => {
           report: () => "Ran.",
         }),
       ],
-      { name: "jobs", callers: ["cli"] },
+      { name: "jobs", version: "1.0.0", callers: ["cli"] },
     );
   }
   const ctx = { caller: "cli", app: undefined };

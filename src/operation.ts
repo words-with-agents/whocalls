@@ -79,6 +79,8 @@ export interface OperationDefinition<App, Input, Output, Accepts = Input> {
   /** A call with this input writes nothing, such as a dry run. */
   readOnlyWhen?(input: Input): boolean;
   idempotent?: boolean;
+  /** A write that only adds, such as a new note, and never overwrites or deletes. MCP serves it with `destructiveHint: false`. Only on `write`. */
+  additive?: true;
   timeoutMs?: number;
   mcp?: McpEntry;
   cli?: { command?: string[]; positional?: string[] };

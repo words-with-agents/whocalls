@@ -163,6 +163,7 @@ export function grantKey(operation: string, inputHash: string, actor: string | u
 
 export const registry = createRegistry(operations, {
   name: "flags",
+  version: "1.2.3",
   callers: ["cli", "mcp", "http", "ui"],
   allow: (ctx, op) =>
     op.kind === "read" || ctx.app.role === "operator" ? true : { needs: "the operator role" },
