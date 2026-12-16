@@ -12,8 +12,10 @@ import {
 } from "./adapter.ts";
 import type { SurfaceEntry } from "./check.ts";
 import type { HttpManifest, HttpManifestOperation } from "./interfaces.ts";
-import type { Failure, Operation, Result } from "./operation.ts";
+import type { Caller, Failure, Operation, Result } from "./operation.ts";
 import type { Registry } from "./registry.ts";
+
+export { CALLER_HEADER };
 
 export interface HttpOptions<App> {
   /** Where the routes live. Defaults to `/operations`. */
@@ -24,6 +26,11 @@ export interface HttpOptions<App> {
    * approval comes from `approval.check`, never from a request.
    */
   context(request: Request): HostContext<App> | Promise<HostContext<App>>;
+  /**
+   * Which of the registry's callers this request is, such as `mcp` from a header your gateway signed.
+   * With it, the `whocalls-caller` header, which any client can send, is ignored.
+   */
+  caller?(request: Request): Caller | Promise<Caller>;
   /** Origins a browser may call from besides the handler's own. Requests without an `Origin` header pass. */
   origins?: string[];
   /** Largest request body in bytes. Defaults to 1 MiB. */
@@ -44,7 +51,18 @@ const STATUS: Record<string, number> = {
   WHOCALLS_EXCLUDED: 404,
   WHOCALLS_APPROVAL_REQUIRED: 409,
   WHOCALLS_TIMEOUT: 504,
+  WHOCALLS_INVALID_JSON: 400,
+  WHOCALLS_FORBIDDEN_ORIGIN: 403,
+  WHOCALLS_UNKNOWN_ROUTE: 404,
+  WHOCALLS_METHOD_NOT_ALLOWED: 405,
+  WHOCALLS_BODY_TOO_LARGE: 413,
+  WHOCALLS_UNSUPPORTED_MEDIA_TYPE: 415,
 };
+
+/** The status the handler answers a failure code with, unless the failure carries its own `status`. */
+export function failureStatus(code: string): number {
+  return STATUS[code] ?? 500;
+}
 
 export function createHttpHandler<App>(
   registry: Registry<App>,
@@ -55,19 +73,18 @@ export function createHttpHandler<App>(
 
   const respond = (result: Result, status: number, headers?: Record<string, string>) =>
     Response.json(result, { status, headers });
-  const refuse = (
-    operation: string,
-    status: number,
-    failure: Failure,
-    headers?: Record<string, string>,
-  ) => respond(refusal(operation, failure), status, headers);
+  const refuse = (operation: string, failure: Failure, headers?: Record<string, string>) =>
+    respond(refusal(operation, failure), failureStatus(failure.code), headers);
+
+  function callerOf(request: Request): Caller | Promise<Caller> {
+    if (options.caller) return options.caller(request);
+    const ui = request.headers.get(CALLER_HEADER) === "ui";
+    return ui && registry.options.callers.includes("ui") ? "ui" : "http";
+  }
 
   async function contextOf(request: Request) {
-    const caller =
-      request.headers.get(CALLER_HEADER) === "ui" && registry.options.callers.includes("ui")
-        ? "ui"
-        : "http";
-    const ctx = callContext(await options.context(request), caller, request.signal);
+    const host = await options.context(request);
+    const ctx = callContext(host, await callerOf(request), request.signal);
     // A remote registry forwards its caller's read-only mode; a request can only narrow its own rights.
     if (request.headers.get(READ_ONLY_HEADER) === "1") ctx.readOnly = true;
     return ctx;
@@ -78,7 +95,8 @@ export function createHttpHandler<App>(
       const ctx = await contextOf(request);
       return Promise.all([registry.list(ctx), registry.denied(ctx)]);
     });
-    if (found instanceof HostFailure) return respond(found.result, 500);
+    if (found instanceof HostFailure)
+      return respond(found.result, failureStatus("WHOCALLS_HOST_FAILED"));
     const [listed, denied] = found;
     const body: HttpManifest = {
       name: registry.options.name,
@@ -93,7 +111,7 @@ export function createHttpHandler<App>(
     // A form or a no-cors fetch from another site cannot send this type without a preflight.
     const type = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
     if (type !== "application/json") {
-      return refuse(name, 415, {
+      return refuse(name, {
         code: "WHOCALLS_UNSUPPORTED_MEDIA_TYPE",
         why: `The request body is ${type ? `\`${type}\`` : "untyped"}, and operations take JSON.`,
         fix: "Send `content-type: application/json`.",
@@ -102,7 +120,7 @@ export function createHttpHandler<App>(
     const limit = registry.get(name)?.http?.maxBytes ?? maxBytes;
     const text = await readBody(request, limit);
     if (text === undefined) {
-      return refuse(name, 413, {
+      return refuse(name, {
         code: "WHOCALLS_BODY_TOO_LARGE",
         why: `The request body is larger than ${limit} bytes.`,
         fix: "Send a smaller input.",
@@ -113,7 +131,7 @@ export function createHttpHandler<App>(
       // An empty body is the empty input, as on MCP and the CLI.
       if (text !== "") input = JSON.parse(text);
     } catch {
-      return refuse(name, 400, {
+      return refuse(name, {
         code: "WHOCALLS_INVALID_JSON",
         why: "The request body is not JSON.",
         fix: "Send the operation's input as a JSON body.",
@@ -127,7 +145,7 @@ export function createHttpHandler<App>(
       result,
       result.ok
         ? (registry.get(name)?.http?.status ?? 200)
-        : (result.failure.status ?? STATUS[result.failure.code] ?? 500),
+        : (result.failure.status ?? failureStatus(result.failure.code)),
     );
   }
 
@@ -135,7 +153,7 @@ export function createHttpHandler<App>(
     async fetch(request) {
       const origin = foreignOrigin(request, options.origins);
       if (origin !== undefined) {
-        return refuse("", 403, {
+        return refuse("", {
           code: "WHOCALLS_FORBIDDEN_ORIGIN",
           why: `A page on ${origin} may not call these operations.`,
           fix: "Call from the server's own origin, or add this origin to `origins`.",
@@ -144,18 +162,17 @@ export function createHttpHandler<App>(
       const path = new URL(request.url).pathname.replace(/\/$/, "");
       if (path === base) {
         if (request.method === "GET") return manifest(request);
-        return refuse("", 405, methodFailure("GET"), { allow: "GET" });
+        return refuse("", methodFailure("GET"), { allow: "GET" });
       }
       if (!path.startsWith(`${base}/`)) {
-        return refuse("", 404, {
+        return refuse("", {
           code: "WHOCALLS_UNKNOWN_ROUTE",
           why: `${path} is not under ${base}.`,
           fix: `Call POST ${base}/<operation name>, or GET ${base} for the list.`,
         });
       }
       const name = path.slice(base.length + 1);
-      if (request.method !== "POST")
-        return refuse(name, 405, methodFailure("POST"), { allow: "POST" });
+      if (request.method !== "POST") return refuse(name, methodFailure("POST"), { allow: "POST" });
       return run(request, name);
     },
 

@@ -221,6 +221,8 @@ export default { fetch: (request: Request) => handler.fetch(request) };
 
 `POST /operations/<name>` takes the input as JSON and always answers with the `Result`. `GET /operations` lists the operations the caller may use, with their JSON Schemas. A browser request from another origin gets 403, and so does a form post, which cannot send `content-type: application/json`.
 
+A request counts as the caller `http`, or `ui` when it sends `whocalls-caller: ui`, which any client can. When your host knows better, pass `caller: (request) => ...` and return one of the registry's callers, such as `mcp` for a request your gateway signed: that caller's exclusions apply, and the header is ignored. `whocalls/http` also exports the header's name as `CALLER_HEADER`, and `failureStatus(code)`, the status the handler answers a failure code with.
+
 An operation can declare the shape of its result and tune its route:
 
 <!-- example: output.ts -->
@@ -534,17 +536,17 @@ export const listed = (
 
 A failure has a `code`, a `why` and, when there is one, a `fix`, in the shape of a [nostics](https://github.com/vercel-labs/nostics) diagnostic, so `readerly/nostics` can print it. Every code whocalls makes starts with `WHOCALLS_`. Your handler's own codes, such as `FLAG_NOT_FOUND`, pass through.
 
-| Code                         | HTTP status | CLI exit code | When                                                                                                              |
-| ---------------------------- | ----------- | ------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `WHOCALLS_UNKNOWN_OPERATION` | 404         | 2             | No operation has that name. The fix lists the closest names.                                                      |
-| `WHOCALLS_EXCLUDED`          | 404         | 2             | The operation is excluded for this caller. `why` is the reason.                                                   |
-| `WHOCALLS_INVALID_INPUT`     | 400         | 2             | The input failed validation. `issues` lists every problem.                                                        |
-| `WHOCALLS_READ_ONLY`         | 403         | 1             | Read-only mode, and the operation writes.                                                                         |
-| `WHOCALLS_NOT_ALLOWED`       | 403         | 1             | `allow` refused. `needs` says what the caller lacks.                                                              |
-| `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | No person approved this input. `approvalUrl` says where.                                                          |
-| `WHOCALLS_TIMEOUT`           | 504         | 1             | The handler passed its `timeoutMs`, or the registry's.                                                            |
-| `WHOCALLS_FAILED`            | 500         | 1             | The handler threw something that is not an `OperationError`. Its text goes to `onCall` only, never to the caller. |
-| `WHOCALLS_HOST_FAILED`       | 500         | 1             | Your `context`, `allow` or `approval.check` threw. The error's message is not shown, because it may hold a token. |
+| Code                         | HTTP status | CLI exit code | When                                                                                                                        |
+| ---------------------------- | ----------- | ------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `WHOCALLS_UNKNOWN_OPERATION` | 404         | 2             | No operation has that name. The fix lists the closest names.                                                                |
+| `WHOCALLS_EXCLUDED`          | 404         | 2             | The operation is excluded for this caller. `why` is the reason.                                                             |
+| `WHOCALLS_INVALID_INPUT`     | 400         | 2             | The input failed validation. `issues` lists every problem.                                                                  |
+| `WHOCALLS_READ_ONLY`         | 403         | 1             | Read-only mode, and the operation writes.                                                                                   |
+| `WHOCALLS_NOT_ALLOWED`       | 403         | 1             | `allow` refused. `needs` says what the caller lacks.                                                                        |
+| `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | No person approved this input. `approvalUrl` says where.                                                                    |
+| `WHOCALLS_TIMEOUT`           | 504         | 1             | The handler passed its `timeoutMs`, or the registry's.                                                                      |
+| `WHOCALLS_FAILED`            | 500         | 1             | The handler threw something that is not an `OperationError`. Its text goes to `onCall` only, never to the caller.           |
+| `WHOCALLS_HOST_FAILED`       | 500         | 1             | Your `context`, `allow`, `approval.check` or `caller` threw. The error's message is not shown, because it may hold a token. |
 
 When a caller has to act on a failure in code, such as show who holds a lock, the handler adds `details`, a JSON object: `new OperationError({ code, why, details: { holder } })`. It arrives as `result.failure.details` through every interface, the CLI's `--json` included. The CLI leaves it out of what a person reads.
 

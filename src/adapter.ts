@@ -46,14 +46,14 @@ export function callContext<App>(
   return ctx;
 }
 
-/** A step that ran host code (`context`, `allow`, `approval`) and threw. */
+/** A step that ran host code, such as `context`, `allow` or `approval.check`, and threw. */
 export class HostFailure {
   readonly result: Result;
 
   constructor(operation: string) {
     this.result = refusal(operation, {
       code: "WHOCALLS_HOST_FAILED",
-      why: `The host failed before ${operation || "the request"} could run: its context, allow or approval check threw.`,
+      why: `The host failed before ${operation || "the request"} could run: one of its own functions, such as context, allow or approval.check, threw.`,
       fix: "This is a bug in the host, not in the call. Its error is not shown because it may hold secrets; check the host's logs.",
     });
   }

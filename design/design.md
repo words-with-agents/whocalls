@@ -31,7 +31,7 @@ This file is the contract. Code, tests and README follow it. A change to behavio
 | --- | --- | --- |
 | `whocalls` | `src/index.ts` | `defineOperation`, `createRegistry`, result and failure types, `HostContext`, `unchanged`, `OperationError`, `formatMatrix` |
 | `whocalls/mcp` | `src/mcp.ts` | `createMcpServer`, and `toolOf` and `toolHints` for a hand-written server |
-| `whocalls/http` | `src/http.ts` | `createHttpHandler` |
+| `whocalls/http` | `src/http.ts` | `createHttpHandler`, `failureStatus`, `CALLER_HEADER` |
 | `whocalls/client` | `src/client.ts` | `createClient` |
 | `whocalls/remote` | `src/remote.ts` | `createRemoteRegistry`, `fetchManifest` |
 | `whocalls/cli` | `src/cli.ts` | `createCli` |
@@ -221,7 +221,7 @@ type HostContext<App> = Omit<CallContext<App>, "caller" | "confirmedByPerson">;
 ```
 
 - Each adapter builds the call context from the host's with one function, which sets `caller` and deletes `confirmedByPerson` at run time too, so a cast or plain JavaScript cannot approve a call through the context.
-- A `context`, `allow` or `approval.check` that throws fails the call with one `Result`: `WHOCALLS_HOST_FAILED`, `changed: "no"`, and a `why` without the error's message, which may hold a token or a query. HTTP answers it with 500, the CLI with exit code 1, MCP `tools/call` with an `isError` tool result. The CLI answers any other throw of host code, such as `cli.format`, with the same code and no text either.
+- A `context`, `allow`, `approval.check` or HTTP `caller` that throws fails the call with one `Result`: `WHOCALLS_HOST_FAILED`, `changed: "no"`, and a `why` without the error's message, which may hold a token or a query. HTTP answers it with 500, the CLI with exit code 1, MCP `tools/call` with an `isError` tool result. The CLI answers any other throw of host code, such as `cli.format`, with the same code and no text either.
 - Each adapter has a static, synchronous `surface(): SurfaceEntry[]` for `checkInterfaces`: what it serves, ignoring `allow` and read-only mode, which depend on who asks.
 
 ```ts
@@ -291,10 +291,14 @@ createHttpHandler(registry, {
   base?: string, // default "/operations"
   /** The host's context for this request. It cannot set `confirmedByPerson`. */
   context(request: Request): HostContext<App> | Promise<HostContext<App>>,
+  /** Which of the registry's callers this request is. Without it, the `whocalls-caller` header decides between `ui` and `http`. */
+  caller?(request: Request): Caller | Promise<Caller>,
   /** Origins a browser may call from besides the handler's own. */
   origins?: string[],
   maxBytes?: number, // request body limit, default 1 MiB; an operation's `http.maxBytes` replaces it for its route
 }): { fetch(request: Request): Promise<Response>; surface(): SurfaceEntry[] };
+failureStatus(code: string): number; // the handler's status for a failure code, 500 for a code it does not know
+CALLER_HEADER: "whocalls-caller";
 ```
 
 - `POST <base>/<name>` with the input as a JSON body and `content-type: application/json` runs `registry.call` and returns the `Result` as JSON, always, including for failures the adapter itself makes. The adapter checks no permission and never sets `confirmedByPerson`: approval comes from the registry's `approval.check`, never from the input or the request.
@@ -304,7 +308,7 @@ createHttpHandler(registry, {
 - The adapter's own failures use the same `Result` shape: 400 `WHOCALLS_INVALID_JSON` for a body that is not JSON, 415 `WHOCALLS_UNSUPPORTED_MEDIA_TYPE` for a `POST` without `content-type: application/json`, 413 `WHOCALLS_BODY_TOO_LARGE` when `content-length` says more than `maxBytes`, before reading, or when the body passes it while being read, which cancels the stream, 500 `WHOCALLS_HOST_FAILED`, 405 `WHOCALLS_METHOD_NOT_ALLOWED` with an `Allow` header (`POST` on an operation route, `GET` on the base), 404 `WHOCALLS_UNKNOWN_ROUTE` for a path outside `<base>`.
 - `GET <base>` returns the `HttpManifest`: `registry.list(ctx)` for the request's context, so the manifest and `POST` agree on what the caller may use. The manifest has the registry's `name` and `version`. Each entry has kind, summary, description, the input's JSON Schema (`draft-2020-12`), the output's as `outputSchema` when the operation has `output`, and the definition's `idempotent`, `additive`, `openWorld`, `longRunning`, `mcp` and `cli` (without `format`) and `exclude` when set, and `approval: true` when `approval` is set, so another process can serve the operation. `denied` has the entries of `registry.denied(ctx)`, each with `needs`.
 - A request with `whocalls-read-only: 1` is read-only, whatever the context says; it can only narrow, so any request may send it.
-- The caller is `http`, or `ui` when the request has `whocalls-caller: ui` and the registry serves `"ui"`. Any other value is `http`. There is no option to choose the caller from the request.
+- The caller is what the host's `caller(request)` returns, such as `mcp` from a header its gateway signed. That caller's exclusions apply, and the `whocalls-caller` header is ignored, since any client can send it. Without `caller`, it is `http`, or `ui` when the request has `whocalls-caller: ui` and the registry serves `"ui"`; any other value is `http`.
 - `surface()` has one entry per operation not excluded for `http`.
 
 ```ts

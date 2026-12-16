@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import { checkInterfaces, httpSurface } from "../src/check.ts";
-import { createHttpHandler, type HttpOptions } from "../src/http.ts";
+import { CALLER_HEADER, createHttpHandler, failureStatus, type HttpOptions } from "../src/http.ts";
 import type { HttpManifest } from "../src/interfaces.ts";
 import { createRegistry, type CallEvent, type HostContext, type Result } from "../src/index.ts";
 import { createApp, type App } from "./example/app.ts";
@@ -226,6 +226,33 @@ describe("the caller", () => {
     expect(events.map((event) => event.caller)).toEqual(["http"]);
   });
 
+  it("is what the host's `caller` says, and the header is ignored", async () => {
+    const events: CallEvent[] = [];
+    const audited = createRegistry(operations, {
+      ...registry.options,
+      onCall: (event) => void events.push(event),
+    });
+    const handler = createHttpHandler(audited, {
+      context: () => ({ app: createApp() }),
+      caller: async (request) => (request.headers.get("x-signed") === "mcp" ? "mcp" : "http"),
+    });
+    const post = (name: string, headers: Record<string, string>) =>
+      handler.fetch(new Request(url(`/operations/${name}`), json({}, headers)));
+    await post("flags.find", { "x-signed": "mcp", [CALLER_HEADER]: "ui" });
+    await post("flags.find", { [CALLER_HEADER]: "ui" });
+    expect(events.map((event) => event.caller)).toEqual(["mcp", "http"]);
+
+    // The exclusions of that caller apply, to a call and to the manifest.
+    const excluded = await post("cache.clear", { "x-signed": "mcp" });
+    expect(excluded.status).toBe(404);
+    expect(failureOf(await result(excluded)).code).toBe("WHOCALLS_EXCLUDED");
+    const manifest = await handler.fetch(
+      new Request(url("/operations"), { headers: { "x-signed": "mcp" } }),
+    );
+    const { operations: listed, denied } = (await manifest.json()) as HttpManifest;
+    expect([...listed, ...denied].map((op) => op.name)).not.toContain("cache.clear");
+  });
+
   it("passes the host's actor and user to the call", async () => {
     const onCall = vi.fn();
     const audited = createRegistry(operations, { ...registry.options, onCall });
@@ -238,6 +265,19 @@ describe("the caller", () => {
     });
     await handler.fetch(new Request(url("/operations/flags.find"), json({})));
     expect(onCall.mock.calls[0]?.[0]).toMatchObject({ user: { id: "u1" }, actor: { id: "bot" } });
+  });
+});
+
+describe("failureStatus", () => {
+  it.each([
+    ["WHOCALLS_INVALID_INPUT", 400],
+    ["WHOCALLS_APPROVAL_REQUIRED", 409],
+    ["WHOCALLS_TIMEOUT", 504],
+    ["WHOCALLS_BODY_TOO_LARGE", 413],
+    ["WHOCALLS_HOST_FAILED", 500],
+    ["FLAG_LOCKED", 500],
+  ])("gives %s %i", (code, status) => {
+    expect(failureStatus(code)).toBe(status);
   });
 });
 
