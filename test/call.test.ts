@@ -51,6 +51,21 @@ describe("registry.call, in pipeline order", () => {
     expect(result.failure.fix).toMatch(/^Use one of: flags\.set, /);
   });
 
+  it("1. lets the host explain an unknown name, and keeps the closest names for the rest", async () => {
+    const explaining = createRegistry(operations, {
+      ...registry.options,
+      unknown: (name) =>
+        name.startsWith("queue.") ? { why: "Queues are off in this app." } : undefined,
+    });
+    const off = failure(await explaining.call("queue.list" as string, {}, operator()));
+    expect(off.failure).toEqual({
+      code: "WHOCALLS_UNKNOWN_OPERATION",
+      why: "Queues are off in this app.",
+    });
+    const typo = failure(await explaining.call("flags.sett" as string, staging, operator()));
+    expect(typo.failure.fix).toMatch(/^Use one of: flags\.set, /);
+  });
+
   it("2. refuses an operation excluded for the caller, with the reason", async () => {
     const result = failure(await call("cache.clear", {}, operator({ caller: "mcp" })));
     expect(result.failure).toEqual({
@@ -203,6 +218,38 @@ describe("registry.call, in pipeline order", () => {
     ).toEqual({
       version: 2,
     });
+  });
+
+  it("6. refuses with the host's own code when approval.check returns a failure", async () => {
+    const refusal = {
+      code: "CONFIRMATION_REQUIRED",
+      why: "Nobody confirmed this change.",
+      fix: "Ask the user to confirm it.",
+      status: 409,
+    };
+    const requests: ApprovalRequest<App>[] = [];
+    const url = vi.fn(() => "https://flags.example/approve");
+    const gated = createRegistry(operations, {
+      ...registry.options,
+      approval: {
+        check: (request) => {
+          requests.push(request);
+          return request.ctx.app.grants.delete(request.operation) || refusal;
+        },
+        url,
+      },
+    });
+    const ctx = operator({ caller: "mcp" });
+    // A field the model adds never approves: the check gets the validated input, without it.
+    const smuggled = { ...production, confirm: true, approved: true, confirmedByPerson: true };
+    const refused = failure(await gated.call("flags.set" as string, smuggled, ctx));
+    expect(refused).toMatchObject({ changed: "no", failure: refusal });
+    expect(refused.failure).toEqual(refusal);
+    expect(requests.map((request) => request.input)).toEqual([production]);
+    expect(url).not.toHaveBeenCalled();
+    expect(ctx.app.store.flags[1]?.state).toBe("on");
+    ctx.app.grants.add("flags.set");
+    expect(success(await gated.call("flags.set", production, ctx)).changed).toBe("yes");
   });
 
   it("8. turns report into the message", async () => {

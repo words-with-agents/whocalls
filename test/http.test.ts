@@ -268,6 +268,29 @@ describe("the caller", () => {
   });
 });
 
+describe("a refusal from approval.check", () => {
+  it("answers with the host's own code and status", async () => {
+    const gated = createRegistry(operations, {
+      ...registry.options,
+      approval: { check: () => ({ code: "FROZEN", why: "Releases are frozen.", status: 423 }) },
+    });
+    const app = createApp();
+    const handler = createHttpHandler(gated, { context: () => ({ app }) });
+    const response = await handler.fetch(
+      new Request(
+        url("/operations/flags.set"),
+        json({ environment: "production", flag: "checkout", state: "off" }),
+      ),
+    );
+    expect(response.status).toBe(423);
+    expect(failureOf(await result(response))).toEqual({
+      code: "FROZEN",
+      why: "Releases are frozen.",
+      status: 423,
+    });
+  });
+});
+
 describe("failureStatus", () => {
   it.each([
     ["WHOCALLS_INVALID_INPUT", 400],

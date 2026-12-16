@@ -91,6 +91,7 @@ describe("README examples", () => {
         "client.ts",
         "declared.ts",
         "handwritten.ts",
+        "host.ts",
         "http.ts",
         "mcp.ts",
         "missing.ts",

@@ -110,11 +110,13 @@ interface RegistryOptions<App> {
   /** Runs before every operation's own `allow`. */
   allow?(ctx: CallContext<App>, operation: Operation<App>): Verdict | Promise<Verdict>;
   approval?: {
-    /** True when a person approved this exact request. The host stores and consumes grants. */
-    check(request: ApprovalRequest<App>): boolean | Promise<boolean>;
+    /** True when a person approved this exact request. The host stores and consumes grants. False asks for an approval; a `Failure` refuses with the host's own code, why, fix and status. */
+    check(request: ApprovalRequest<App>): boolean | Failure | Promise<boolean | Failure>;
     /** Where a signed-in person approves it. Returned in the failure, and by MCP as URL elicitation. */
     url?(request: ApprovalRequest<App>): string | Promise<string>;
   };
+  /** Explains a name the registry does not have, such as an operation of a feature that is off. */
+  unknown?(name: string): { why: string; fix?: string } | undefined;
   /** Called after every call, for usage counts and audit (whoacted). Errors here are swallowed. */
   onCall?(event: CallEvent): void | Promise<void>;
   /** The limit for an operation without its own `timeoutMs`. A `longRunning` operation has none unless it sets its own. */
@@ -194,12 +196,12 @@ Operations are defined before the registry, so `ctx.call` is typed when it gets 
 
 The pipeline, in order. The first failing step returns its failure.
 
-1. Find the operation: `WHOCALLS_UNKNOWN_OPERATION`. The fix lists the closest names.
+1. Find the operation: `WHOCALLS_UNKNOWN_OPERATION`. The host's `unknown(name)` gives the why and fix when it returns them; otherwise the fix lists the closest names. The code is the same either way. The CLI's unknown command and MCP's unknown tool never name an operation, so `unknown` does not see them, and a remote registry answers an unknown name itself.
 2. Excluded for `ctx.caller`: `WHOCALLS_EXCLUDED`, with the reason as `why`. An `mcp: { via }` operation counts as excluded for `"mcp"`, with a reason that names its `via`. A nested `ctx.call` skips this step, because `via` and jobs reach operations their caller cannot call directly.
 3. Validate the input: `WHOCALLS_INVALID_INPUT`, with every issue and its path.
 4. Read-only: `WHOCALLS_READ_ONLY`.
 5. `allow` of the registry, then of the operation: `WHOCALLS_NOT_ALLOWED`, with `needs`.
-6. Approval, when `approval` is `"person"` or its predicate returns true, unless `ctx.confirmedByPerson`: `approval.check({ operation, inputHash, input, ctx })`. False gives `WHOCALLS_APPROVAL_REQUIRED` with `approvalUrl` when `approval.url` exists. `inputHash` is the SHA-256, in hex, of the operation name, a line break, and the validated input as `JSON.stringify` with every object's keys sorted.
+6. Approval, when `approval` is `"person"` or its predicate returns true, unless `ctx.confirmedByPerson`: `approval.check({ operation, inputHash, input, ctx })`. False gives `WHOCALLS_APPROVAL_REQUIRED` with `approvalUrl` when `approval.url` exists. A `Failure` is returned as it is, with `changed: "no"`: the host's gate on the parsed input, such as a 409 with its own code. Its `status` follows the rule of an `OperationError`'s. It is final for the call, so no adapter asks a person or offers a URL for it. This is the only host gate after `allow`; it decides from `ctx`, and an input field never counts as approval. `inputHash` is the SHA-256, in hex, of the operation name, a line break, and the validated input as `JSON.stringify` with every object's keys sorted.
 7. Run, with `ctx.signal` joined with the timeout: the operation's `timeoutMs`, else the registry's, which a `longRunning` operation skips. A timeout gives `WHOCALLS_TIMEOUT` with the elapsed time and the limit. A thrown `OperationError` gives its own code, why and fix, which its author wrote for the caller. Any other throw gives `WHOCALLS_FAILED` with a `why` that names the operation and says it failed unexpectedly, without the error's text, which may hold a token or a query: the error goes to `onCall` as `error`.
 8. Report: `report(output, input)` becomes `message`. A throwing `report` gives `WHOCALLS_FAILED`, also without the error's text, with the `changed` of a throwing handler, since the handler already ran.
 
@@ -209,7 +211,7 @@ The pipeline, in order. The first failing step returns its failure.
 
 **HTTP entry.** `http.maxBytes` must be a positive whole number and `http.status` a whole number from 200 to 299, and `http` with `exclude.http` is a definition error. The status applies to a successful result only; a failure keeps the status of its code.
 
-`registry.call` throws only when host code it runs before the handler throws: `allow` or `approval.check`. `allow` may be async, for a host whose permissions need a lookup, such as a section grant in a database, so `list` is async and every adapter awaits it: `tools/list`, the manifest and CLI help. `list` runs `allow` for the listed operations side by side, and `call` runs the same `allow`, so for one context the list and the call agree. `denied` runs the same verdicts and keeps the rest: `needs` from `allow`, or "a session that can write" for a write that read-only mode drops. Adapters show it so a caller can tell a missing permission from a missing feature. A host that already holds the permissions loads them in its adapter's `context()` and returns a plain verdict. Authentication, and its 401, runs in the host before `fetch`.
+`registry.call` throws only when host code it runs before the handler throws: `allow`, `approval.check` or `unknown`. `allow` may be async, for a host whose permissions need a lookup, such as a section grant in a database, so `list` is async and every adapter awaits it: `tools/list`, the manifest and CLI help. `list` runs `allow` for the listed operations side by side, and `call` runs the same `allow`, so for one context the list and the call agree. `denied` runs the same verdicts and keeps the rest: `needs` from `allow`, or "a session that can write" for a write that read-only mode drops. Adapters show it so a caller can tell a missing permission from a missing feature. A host that already holds the permissions loads them in its adapter's `context()` and returns a plain verdict. Authentication, and its 401, runs in the host before `fetch`.
 
 ### Adapters
 
@@ -221,7 +223,7 @@ type HostContext<App> = Omit<CallContext<App>, "caller" | "confirmedByPerson">;
 ```
 
 - Each adapter builds the call context from the host's with one function, which sets `caller` and deletes `confirmedByPerson` at run time too, so a cast or plain JavaScript cannot approve a call through the context.
-- A `context`, `allow`, `approval.check` or HTTP `caller` that throws fails the call with one `Result`: `WHOCALLS_HOST_FAILED`, `changed: "no"`, and a `why` without the error's message, which may hold a token or a query. HTTP answers it with 500, the CLI with exit code 1, MCP `tools/call` with an `isError` tool result. The CLI answers any other throw of host code, such as `cli.format`, with the same code and no text either.
+- A `context`, `allow`, `approval.check`, `unknown` or HTTP `caller` that throws fails the call with one `Result`: `WHOCALLS_HOST_FAILED`, `changed: "no"`, and a `why` without the error's message, which may hold a token or a query. HTTP answers it with 500, the CLI with exit code 1, MCP `tools/call` with an `isError` tool result. The CLI answers any other throw of host code, such as `cli.format`, with the same code and no text either.
 - Each adapter has a static, synchronous `surface(): SurfaceEntry[]` for `checkInterfaces`: what it serves, ignoring `allow` and read-only mode, which depend on who asks.
 
 ```ts

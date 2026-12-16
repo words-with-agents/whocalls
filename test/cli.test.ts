@@ -593,6 +593,19 @@ describe("approval edge cases", () => {
     expect(cli.app.store.cacheClears).toBe(0);
   });
 
+  it("shows a host's own refusal without asking, since an answer would not change it", async () => {
+    const gated = createRegistry(operations, {
+      ...registry.options,
+      approval: { check: () => ({ code: "FROZEN", why: "Releases are frozen." }) },
+    });
+    const cli = harness({ tty: true, stdin: "y\n", flags: gated });
+    const set = ["--environment", "production", "--flag", "checkout", "--state", "off"];
+    expect(await cli.run("flags", "set", ...set)).toBe(1);
+    expect(cli.stderr()).toContain("Releases are frozen.");
+    expect(cli.stderr()).not.toContain("(y/N)");
+    expect(cli.app.store.flags[1]?.state).toBe("on");
+  });
+
   it("does not run a write again after a nested approval, so its side effect happens once", async () => {
     const operation = defineOperation<App>();
     const send = operation({

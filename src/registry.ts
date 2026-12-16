@@ -46,11 +46,17 @@ export interface RegistryOptions<App = unknown> {
   /** Runs before every operation's own `allow`. It may be async. */
   allow?(ctx: CallContext<App>, operation: Operation<App>): Verdict | Promise<Verdict>;
   approval?: {
-    /** True when a person approved this exact request. The host stores and consumes grants. */
-    check(request: ApprovalRequest<App>): boolean | Promise<boolean>;
+    /**
+     * True when a person approved this exact request. The host stores and consumes grants. False asks
+     * for an approval, and a `Failure` refuses with the host's own code, why, fix and HTTP status.
+     * Read the approval from `ctx`, never from `input`, which a model writes.
+     */
+    check(request: ApprovalRequest<App>): boolean | Failure | Promise<boolean | Failure>;
     /** Where a signed-in person approves it. Returned in the failure, and by MCP as URL elicitation. */
     url?(request: ApprovalRequest<App>): string | Promise<string>;
   };
+  /** Explains a name the registry does not have, such as an operation of a feature that is off. `undefined` keeps the closest names. */
+  unknown?(name: string): { why: string; fix?: string } | undefined;
   /** Called after every call, for usage counts and audit (whoacted). Errors here are swallowed. */
   onCall?(event: CallEvent): void | Promise<void>;
   /** The limit for an operation without its own `timeoutMs`. A `longRunning` operation has none unless it sets its own. */
@@ -183,11 +189,11 @@ export function createRegistry<const Ops extends readonly Operation[]>(
 
     const op = byName.get(name);
     if (!op) {
-      return fail("no", {
-        code: "WHOCALLS_UNKNOWN_OPERATION",
+      const explained = options.unknown?.(name) ?? {
         why: `${options.name} has no operation named "${name}".`,
         fix: `Use one of: ${closest(name, [...byName.keys()]).join(", ")}.`,
-      });
+      };
+      return fail("no", { code: "WHOCALLS_UNKNOWN_OPERATION", ...explained });
     }
 
     // A nested call skips the exclusion: `via` and jobs reach operations their caller cannot call directly.
@@ -239,7 +245,10 @@ export function createRegistry<const Ops extends readonly Operation[]>(
         input: value,
         ctx,
       };
-      if ((await options.approval?.check(request)) !== true) {
+      const verdict = await options.approval?.check(request);
+      // `OperationError` holds the rule for a host's own `status`, here as for a handler's failure.
+      if (typeof verdict === "object") return fail("no", new OperationError(verdict).failure);
+      if (verdict !== true) {
         const approvalUrl = await options.approval?.url?.(request);
         return fail("no", {
           code: "WHOCALLS_APPROVAL_REQUIRED",

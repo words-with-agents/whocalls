@@ -411,6 +411,86 @@ A client that supports URL elicitation gets the `approvalUrl` as a request to op
 
 Only the CLI can say that a person confirmed. At a terminal it asks, and the answer sets `confirmedByPerson`. In a script a person wrote, `--yes` does the same. When readerly detects an agent, `--yes` does nothing, so an agent that runs the CLI cannot approve its own call. Adapter contexts drop `confirmedByPerson` if a host passes it.
 
+### The host's own answers
+
+`approval.check` can also return a failure instead of `false`, to refuse with your own code, reason, fix and HTTP status. It sees the validated input, after read-only mode and `allow`. A refusal is final for that call: the CLI does not ask, and MCP does not offer a URL. `unknown` explains a name the registry does not have, such as an operation of a feature that is off; return `undefined` to keep the closest names. `caller` decides who is calling over HTTP:
+
+<!-- example: host.ts -->
+
+```ts
+import { createRegistry } from "whocalls";
+import { createHttpHandler } from "whocalls/http";
+import { createApp, findFlags, registry, setFlag } from "./registry.ts";
+
+const strict = createRegistry([findFlags, setFlag], {
+  ...registry.options,
+  approval: {
+    // `input` is validated, and a model wrote it: look for the approval in `ctx`, never in `input`.
+    check: ({ operation, inputHash, ctx }) =>
+      ctx.app.grants.delete(`${operation}:${inputHash}:${ctx.actor?.id ?? "person"}`) || {
+        code: "CONFIRMATION_REQUIRED",
+        why: `${operation} changes production, and nobody confirmed it.`,
+        fix: "Ask the user to confirm the change in the console.",
+        status: 409,
+      },
+  },
+  unknown: (name) =>
+    name.startsWith("experiments.")
+      ? { why: "Experiments are off in this app.", fix: "Set `experiments: true` and redeploy." }
+      : undefined,
+});
+
+const app = createApp();
+
+export const handler = createHttpHandler(strict, {
+  context: () => ({ app, user: { id: "maxi" } }),
+  // Only the gateway knows the token, so a browser cannot pass for a model or the reverse.
+  caller: (request) =>
+    request.headers.get("x-gateway-token") === process.env.GATEWAY_TOKEN ? "mcp" : "ui",
+});
+
+const context = { caller: "mcp", app, user: { id: "maxi" } } as const;
+export const refused = await strict.call(
+  "flags.set",
+  { environment: "production", flag: "checkout", state: "off" },
+  context,
+);
+export const off = await strict.call("experiments.start" as string, {}, context);
+```
+
+<!-- output: host.refused -->
+
+```json
+{
+  "ok": false,
+  "operation": "flags.set",
+  "changed": "no",
+  "failure": {
+    "code": "CONFIRMATION_REQUIRED",
+    "why": "flags.set changes production, and nobody confirmed it.",
+    "fix": "Ask the user to confirm the change in the console.",
+    "status": 409
+  }
+}
+```
+
+<!-- output: host.off -->
+
+```json
+{
+  "ok": false,
+  "operation": "experiments.start",
+  "changed": "no",
+  "failure": {
+    "code": "WHOCALLS_UNKNOWN_OPERATION",
+    "why": "Experiments are off in this app.",
+    "fix": "Set `experiments: true` and redeploy."
+  }
+}
+```
+
+`unknown` answers `registry.call`, and so HTTP. The CLI reports an unknown command and MCP an unknown tool before any operation is named.
+
 ## Results
 
 `registry.call(name, input, ctx)` never throws for a failed operation. It returns a `Result`:
@@ -536,17 +616,17 @@ export const listed = (
 
 A failure has a `code`, a `why` and, when there is one, a `fix`, in the shape of a [nostics](https://github.com/vercel-labs/nostics) diagnostic, so `readerly/nostics` can print it. Every code whocalls makes starts with `WHOCALLS_`. Your handler's own codes, such as `FLAG_NOT_FOUND`, pass through.
 
-| Code                         | HTTP status | CLI exit code | When                                                                                                                        |
-| ---------------------------- | ----------- | ------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `WHOCALLS_UNKNOWN_OPERATION` | 404         | 2             | No operation has that name. The fix lists the closest names.                                                                |
-| `WHOCALLS_EXCLUDED`          | 404         | 2             | The operation is excluded for this caller. `why` is the reason.                                                             |
-| `WHOCALLS_INVALID_INPUT`     | 400         | 2             | The input failed validation. `issues` lists every problem.                                                                  |
-| `WHOCALLS_READ_ONLY`         | 403         | 1             | Read-only mode, and the operation writes.                                                                                   |
-| `WHOCALLS_NOT_ALLOWED`       | 403         | 1             | `allow` refused. `needs` says what the caller lacks.                                                                        |
-| `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | No person approved this input. `approvalUrl` says where.                                                                    |
-| `WHOCALLS_TIMEOUT`           | 504         | 1             | The handler passed its `timeoutMs`, or the registry's.                                                                      |
-| `WHOCALLS_FAILED`            | 500         | 1             | The handler threw something that is not an `OperationError`. Its text goes to `onCall` only, never to the caller.           |
-| `WHOCALLS_HOST_FAILED`       | 500         | 1             | Your `context`, `allow`, `approval.check` or `caller` threw. The error's message is not shown, because it may hold a token. |
+| Code                         | HTTP status | CLI exit code | When                                                                                                                                   |
+| ---------------------------- | ----------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `WHOCALLS_UNKNOWN_OPERATION` | 404         | 2             | No operation has that name. The fix lists the closest names, unless your `unknown` explains it.                                        |
+| `WHOCALLS_EXCLUDED`          | 404         | 2             | The operation is excluded for this caller. `why` is the reason.                                                                        |
+| `WHOCALLS_INVALID_INPUT`     | 400         | 2             | The input failed validation. `issues` lists every problem.                                                                             |
+| `WHOCALLS_READ_ONLY`         | 403         | 1             | Read-only mode, and the operation writes.                                                                                              |
+| `WHOCALLS_NOT_ALLOWED`       | 403         | 1             | `allow` refused. `needs` says what the caller lacks.                                                                                   |
+| `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | No person approved this input. `approvalUrl` says where.                                                                               |
+| `WHOCALLS_TIMEOUT`           | 504         | 1             | The handler passed its `timeoutMs`, or the registry's.                                                                                 |
+| `WHOCALLS_FAILED`            | 500         | 1             | The handler threw something that is not an `OperationError`. Its text goes to `onCall` only, never to the caller.                      |
+| `WHOCALLS_HOST_FAILED`       | 500         | 1             | Your `context`, `allow`, `approval.check`, `unknown` or `caller` threw. The error's message is not shown, because it may hold a token. |
 
 When a caller has to act on a failure in code, such as show who holds a lock, the handler adds `details`, a JSON object: `new OperationError({ code, why, details: { holder } })`. It arrives as `result.failure.details` through every interface, the CLI's `--json` included. The CLI leaves it out of what a person reads.
 
