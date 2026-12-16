@@ -11,16 +11,30 @@ import {
   type Out,
   type Renderer,
 } from "readerly";
-import type { CliCommand } from "./interfaces.ts";
-import type { CallContext, Failure, Operation, Result } from "./operation.ts";
+import {
+  callContext,
+  HostFailure,
+  hostStep,
+  isRecord,
+  jsonSchemaOf,
+  refusal,
+  type HostContext,
+} from "./adapter.ts";
+import { cliSurface, type SurfaceEntry } from "./check.ts";
+import {
+  OperationDefinitionError,
+  type Failure,
+  type Operation,
+  type Result,
+} from "./operation.ts";
 import { closest, commandOf, type Registry } from "./registry.ts";
 
 export interface CliOptions<App> {
-  version: string;
-  /** What every call runs with: the app, who is asking. The CLI sets `caller`, `readOnly` and `confirmedByPerson`. */
-  context():
-    | Omit<CallContext<App>, "caller" | "confirmedByPerson">
-    | Promise<Omit<CallContext<App>, "caller" | "confirmedByPerson">>;
+  /**
+   * What every call runs with: the app, who is asking, and the permissions `allow` reads. The CLI
+   * sets `caller` and `readOnly`, and `confirmedByPerson` only when a person answered its prompt.
+   */
+  context(): HostContext<App> | Promise<HostContext<App>>;
   /** The MCP server `mytool mcp` serves on stdio, when the registry serves `"mcp"`. */
   mcp?: { stdio(): Promise<void> };
   /** Streams, environment and clock. Tests pass fakes. */
@@ -30,8 +44,8 @@ export interface CliOptions<App> {
 export interface Cli {
   /** Runs one invocation and returns its exit code. */
   run(argv: string[]): Promise<number>;
-  /** One command per operation the CLI serves, for `checkInterfaces`. */
-  commands(): CliCommand[];
+  /** One command per operation the CLI serves, for `checkInterfaces`. It ignores `allow` and read-only mode. */
+  surface(): SurfaceEntry[];
 }
 
 type Scalar = "string" | "number" | "integer" | "boolean" | "json";
@@ -78,10 +92,6 @@ const GLOBAL_HELP: [string, string][] = [
   ["--input <json|@file|->", "Pass the whole input as JSON, from a file, or from stdin."],
 ];
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 const kebab = (property: string): string =>
   property.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
 
@@ -93,15 +103,16 @@ function scalarOf(schema: Record<string, unknown>): Scalar {
 }
 
 function flagSpecs(operation: Operation): FlagSpec[] {
-  const schema = operation.input["~standard"].jsonSchema.input({ target: "draft-2020-12" });
+  const schema = jsonSchemaOf(operation);
   const properties = isRecord(schema.properties) ? schema.properties : {};
   const required = Array.isArray(schema.required) ? schema.required : [];
   return Object.entries(properties).map(([property, raw]): FlagSpec => {
     const prop = isRecord(raw) ? raw : {};
     const flag = kebab(property);
     if (RESERVED.has(flag)) {
-      throw new Error(
-        `${operation.name}: the input property "${property}" would take the global flag --${flag}. Rename it.`,
+      throw new OperationDefinitionError(
+        operation.name,
+        `the input property "${property}" would take the global flag --${flag}. Rename it.`,
       );
     }
     const items = prop.type === "array" && isRecord(prop.items) ? prop.items : undefined;
@@ -199,15 +210,27 @@ const jsonRenderer: Renderer<Record<string, unknown>> = {
 
 export function createCli<App>(registry: Registry<App>, options: CliOptions<App>): Cli {
   const tool = registry.options.name;
+  const { version } = registry.options;
   const commands: Command<App>[] = registry.operations
     .filter((operation) => operation.exclude?.cli === undefined)
     .map((operation) => ({ words: commandOf(operation), operation, flags: flagSpecs(operation) }));
+  for (const { operation, flags } of commands) {
+    for (const property of operation.cli?.positional ?? []) {
+      if (!flags.some((spec) => spec.property === property)) {
+        throw new OperationDefinitionError(
+          operation.name,
+          `cli.positional names "${property}", which is not a property of its input.`,
+        );
+      }
+    }
+  }
   const mcp = registry.options.callers.includes("mcp") ? options.mcp : undefined;
   const names = [...commands.map(({ words }) => words.join(" ")), ...(mcp ? ["mcp"] : [])];
 
-  function rootHelp(prefix: string[] = []): string {
+  /** Help for the commands under `prefix`, listing only the operations `listed` holds. */
+  function rootHelp(prefix: string[], listed: ReadonlySet<string>): string {
     const lines = [
-      `${tool} ${options.version}`,
+      `${tool} ${version}`,
       "",
       `Usage: ${[tool, ...prefix].join(" ")} <command> [flags]`,
     ];
@@ -217,7 +240,10 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
       groups.set(group, [...(groups.get(group) ?? []), [words.join(" "), summary]]);
     };
     for (const command of commands) {
-      if (prefix.every((word, i) => command.words[i] === word))
+      if (
+        listed.has(command.operation.name) &&
+        prefix.every((word, i) => command.words[i] === word)
+      )
         add(command.words, command.operation.summary);
     }
     if (mcp && prefix.length === 0) add(["mcp"], "Serves the operations over MCP on stdio.");
@@ -306,13 +332,24 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
       );
     }
     const { values, positionals } = parsed;
+    const readOnly = values["read-only"] === true;
 
     if (values.version === true) {
-      out.write(options.version);
+      out.write(version);
       return out.end();
     }
     if (values.help === true || !command) {
-      out.write(command ? commandHelp(command) : rootHelp(words));
+      if (command) {
+        out.write(commandHelp(command));
+        return out.end();
+      }
+      // The help lists what this person may run, as tools/list and the manifest do.
+      const listed = await hostStep("", async () => {
+        const ctx = callContext(await options.context(), "cli", undefined);
+        return registry.list(readOnly ? { ...ctx, readOnly } : ctx);
+      });
+      if (listed instanceof HostFailure) return show(out, listed.result);
+      out.write(rootHelp(words, new Set(listed.map((op) => op.name))));
       return out.end();
     }
 
@@ -339,15 +376,19 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
       else input[spec.property] = convert(spec, value);
     }
 
-    const base = await options.context();
-    const readOnly = values["read-only"] === true;
-    const call = (confirmedByPerson: boolean) =>
-      registry.call(operation.name, input, {
-        ...base,
-        caller: "cli",
-        ...(readOnly ? { readOnly } : {}),
-        ...(confirmedByPerson ? { confirmedByPerson } : {}),
-      });
+    const host = await hostStep(operation.name, () => options.context());
+    if (host instanceof HostFailure) return show(out, host.result);
+    const base = callContext(host, "cli", undefined);
+    const call = async (confirmedByPerson: boolean): Promise<Result> => {
+      const result = await hostStep(operation.name, () =>
+        registry.call(operation.name, input, {
+          ...base,
+          ...(readOnly ? { readOnly } : {}),
+          ...(confirmedByPerson ? { confirmedByPerson } : {}),
+        }),
+      );
+      return result instanceof HostFailure ? result.result : result;
+    };
 
     // `--yes` means a person wrote the script. An agent reader never gets to approve for itself.
     const { detection } = out.profile;
@@ -374,27 +415,35 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
     let result: Result;
     let confirmed = false;
     if (operation.kind === "destructive" && !readOnly) {
-      // A dry run writes nothing, so it needs no question; the adapter asks the schema, never the permissions.
+      // A dry run writes nothing and invalid input runs nothing, so neither needs a question; the
+      // call below reports the issues. The adapter asks the schema here, never the permissions.
       const checked = await operation.input["~standard"].validate(input);
-      const dryRun = !checked.issues && operation.readOnlyWhen?.(checked.value) === true;
-      if (!dryRun) {
+      const ask = !checked.issues && operation.readOnlyWhen?.(checked.value) !== true;
+      if (ask) {
         confirmed = await approved();
         if (!confirmed) {
-          return show(out, {
-            ok: false,
-            operation: operation.name,
-            changed: "no",
-            failure: refused({
-              code: "",
-              why: `${operation.name} is destructive and nobody approved it, so it did not run.`,
-            }),
-            durationMs: 0,
-          });
+          return show(
+            out,
+            refusal(
+              operation.name,
+              refused({
+                code: "",
+                why: `${operation.name} is destructive and nobody approved it, so it did not run.`,
+              }),
+            ),
+          );
         }
       }
     }
     result = await call(confirmed);
-    if (!result.ok && result.failure.code === "WHOCALLS_APPROVAL_REQUIRED" && !confirmed) {
+    // Only a call that changed nothing runs again: a write that reached an approval through
+    // ctx.call has done its own work, and a second call would do it twice.
+    if (
+      !result.ok &&
+      result.failure.code === "WHOCALLS_APPROVAL_REQUIRED" &&
+      result.changed === "no" &&
+      !confirmed
+    ) {
       result = (await approved())
         ? await call(true)
         : { ...result, failure: refused(result.failure) };
@@ -430,8 +479,10 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
   }
 
   return {
-    commands: () =>
-      commands.map(({ words, operation }) => ({ command: words, operation: operation.name })),
+    surface: () =>
+      cliSurface(
+        commands.map(({ words, operation }) => ({ command: words, operation: operation.name })),
+      ),
 
     async run(argv) {
       const io = { ...processIo(), ...options.io };
@@ -456,7 +507,7 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
       const out = createOut<Record<string, unknown>>({
         tool,
         ...(words.length ? { command: words.join(" ") } : {}),
-        version: options.version,
+        version,
         // A pipe reads the Result as JSON; `--format` and `--json` still choose.
         argv: detection.reader === "pipe" ? [...args, "--json"] : args,
         io,

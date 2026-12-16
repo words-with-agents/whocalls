@@ -2,11 +2,17 @@ import { PassThrough } from "node:stream";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import * as v from "valibot";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { checkInterfaces, cliSurface } from "../src/check.ts";
+import { checkInterfaces } from "../src/check.ts";
 import { createCli } from "../src/cli.ts";
-import { createRegistry, defineOperation } from "../src/index.ts";
+import {
+  createRegistry,
+  defineOperation,
+  OperationDefinitionError,
+  type HostContext,
+  type Registry,
+} from "../src/index.ts";
 import { createApp, type App } from "./example/app.ts";
-import { registry } from "./example/registry.ts";
+import { operations, registry } from "./example/registry.ts";
 
 interface Harness {
   run(...argv: string[]): Promise<number>;
@@ -21,21 +27,24 @@ function harness({
   env = {},
   stdin = "",
   role = "operator",
+  context = (app) => ({ app, user: { id: "u1" } }),
+  flags = registry,
 }: {
   tty?: boolean;
   env?: Record<string, string>;
   /** What a person types, or what a pipe sends. */
   stdin?: string;
   role?: App["role"];
+  context?: (app: App) => HostContext<App>;
+  flags?: Registry<App>;
 } = {}): Harness {
   const app = createApp(role);
   let stdout = "";
   let stderr = "";
   const input = Object.assign(new PassThrough(), { isTTY: tty });
   input.end(stdin);
-  const cli = createCli(registry, {
-    version: "1.2.3",
-    context: () => ({ app, user: { id: "u1" } }),
+  const cli = createCli(flags, {
+    context: () => context(app),
     io: {
       env,
       stdin: input,
@@ -113,14 +122,17 @@ describe("flags from the input schema", () => {
     cli: { positional: ["text"] },
     mcp: { tool: "echo", title: "Echo" },
   });
-  const echo = createRegistry([everything], { name: "t", callers: ["cli", "mcp"] });
+  const echo = createRegistry([everything], {
+    name: "t",
+    version: "1.0.0",
+    callers: ["cli", "mcp"],
+  });
 
   async function run(...argv: string[]) {
     let stdout = "";
     const stdin = Object.assign(new PassThrough(), { isTTY: false });
     stdin.end('{"text":"from stdin","count":1}');
     const cli = createCli(echo, {
-      version: "0.0.0",
       context: () => ({ app: null }),
       io: {
         env: {},
@@ -211,8 +223,7 @@ describe("flags from the input schema", () => {
       mcp: { tool: "clash", title: "Clash" },
     });
     expect(() =>
-      createCli(createRegistry([clash], { name: "t", callers: ["cli", "mcp"] }), {
-        version: "0",
+      createCli(createRegistry([clash], { name: "t", version: "1.0.0", callers: ["cli", "mcp"] }), {
         context: () => ({ app: null }),
       }),
     ).toThrow('types.clash: the input property "json" would take the global flag --json.');
@@ -479,20 +490,20 @@ describe("approval", () => {
 
 describe("the operations stay with the check", () => {
   it("serves one command per operation the CLI does not exclude", () => {
-    const cli = createCli(registry, { version: "1", context: () => ({ app: createApp() }) });
-    expect(cli.commands()).toEqual([
-      { command: ["flags", "find"], operation: "flags.find" },
-      { command: ["flags", "set"], operation: "flags.set" },
-      { command: ["notices", "post"], operation: "notices.post" },
-      { command: ["flags", "export"], operation: "flags.export" },
-      { command: ["cache", "clear"], operation: "cache.clear" },
-      { command: ["keys", "rotate"], operation: "keys.rotate" },
+    const cli = createCli(registry, { context: () => ({ app: createApp() }) });
+    expect(cli.surface()).toEqual([
+      { id: "flags find", operations: ["flags.find"] },
+      { id: "flags set", operations: ["flags.set"] },
+      { id: "notices post", operations: ["notices.post"] },
+      { id: "flags export", operations: ["flags.export"] },
+      { id: "cache clear", operations: ["cache.clear"] },
+      { id: "keys rotate", operations: ["keys.rotate"] },
     ]);
   });
 
   it("is what the check reads", () => {
-    const cli = createCli(registry, { version: "1", context: () => ({ app: createApp() }) });
-    const { problems } = checkInterfaces(registry, { cli: cliSurface(cli.commands()) });
+    const cli = createCli(registry, { context: () => ({ app: createApp() }) });
+    const { problems } = checkInterfaces(registry, { cli: cli.surface() });
     expect(problems.filter((problem) => problem.caller === "cli")).toEqual([]);
   });
 });
@@ -501,17 +512,134 @@ describe("mcp", () => {
   it("serves the registry over stdio when the registry serves mcp", async () => {
     const stdio = vi.fn(async () => undefined);
     const cli = createCli(registry, {
-      version: "1",
       context: () => ({ app: createApp() }),
       mcp: { stdio },
     });
     expect(await cli.run(["mcp"])).toBe(0);
     expect(stdio).toHaveBeenCalledOnce();
-    expect(cli.commands().some(({ command }) => command[0] === "mcp")).toBe(false);
+    expect(cli.surface().some(({ id }) => id === "mcp")).toBe(false);
   });
 
   it("is not a command without an MCP server", async () => {
     const cli = harness();
     expect(await cli.run("mcp")).toBe(2);
+  });
+});
+
+describe("what the host may not decide", () => {
+  const production = ["flags", "set", "--environment", "production", "--flag", "checkout"];
+
+  it("drops confirmedByPerson from the host context", async () => {
+    const cli = harness({
+      context: (app) => ({ app, confirmedByPerson: true }) as HostContext<App>,
+    });
+    expect(await cli.run(...production, "--state", "off")).toBe(1);
+    expect(JSON.parse(cli.stdout()).failure.code).toBe("WHOCALLS_APPROVAL_REQUIRED");
+    expect(cli.app.store.flags[1]?.state).toBe("on");
+  });
+
+  it("fails with WHOCALLS_HOST_FAILED and exit 1 when context or allow throws, without the message", async () => {
+    const throwing = harness({
+      context: () => {
+        throw new Error("token sk-123");
+      },
+    });
+    expect(await throwing.run("flags", "find")).toBe(1);
+    expect(JSON.parse(throwing.stdout())).toMatchObject({
+      ok: false,
+      operation: "flags.find",
+      changed: "no",
+      failure: { code: "WHOCALLS_HOST_FAILED" },
+    });
+    expect(throwing.stdout() + throwing.stderr()).not.toContain("sk-123");
+
+    const denying = createRegistry(operations, {
+      ...registry.options,
+      allow: () => {
+        throw new Error("token sk-123");
+      },
+    });
+    const cli = harness({ flags: denying });
+    expect(await cli.run("flags", "find")).toBe(1);
+    expect(JSON.parse(cli.stdout()).failure.code).toBe("WHOCALLS_HOST_FAILED");
+    expect(await harness({ flags: denying }).run("--help")).toBe(1);
+  });
+});
+
+describe("help follows allow and read-only mode", () => {
+  it("lists only the commands this person may run", async () => {
+    const viewer = harness({ tty: true, role: "viewer" });
+    expect(await viewer.run("--help")).toBe(0);
+    expect(viewer.stdout()).toContain("flags find");
+    expect(viewer.stdout()).not.toContain("flags set");
+  });
+
+  it("hides writes with --read-only, but not one a dry run makes read-only", async () => {
+    const cli = harness({ tty: true });
+    expect(await cli.run("--help", "--read-only")).toBe(0);
+    expect(cli.stdout()).toContain("flags find");
+    expect(cli.stdout()).toContain("cache clear");
+    expect(cli.stdout()).not.toContain("flags set");
+    expect(cli.stdout()).not.toContain("keys rotate");
+  });
+});
+
+describe("approval edge cases", () => {
+  it("shows the issues of invalid input to a destructive command without asking", async () => {
+    const cli = harness({ tty: true, stdin: "y\n" });
+    expect(await cli.run("cache", "clear", "--input", '{"dryRun":"yes"}')).toBe(2);
+    expect(cli.stderr()).toContain("WHOCALLS_INVALID_INPUT");
+    expect(cli.stderr()).not.toContain("(y/N)");
+    expect(cli.app.store.cacheClears).toBe(0);
+  });
+
+  it("does not run a write again after a nested approval, so its side effect happens once", async () => {
+    const operation = defineOperation<App>();
+    const send = operation({
+      name: "notices.send",
+      kind: "write",
+      description: "Sends the latest notice to every subscriber.",
+      input: toStandardJsonSchema(v.object({})),
+      approval: () => true,
+      run: () => ({ sent: true }),
+      report: () => "Sent the notice.",
+    });
+    const publish = operation({
+      name: "notices.publish",
+      kind: "write",
+      description: "Posts a notice, then sends it to every subscriber.",
+      input: toStandardJsonSchema(v.object({})),
+      run: async (_input, ctx) => {
+        ctx.app.store.notices.push("published");
+        await ctx.call(send, {});
+        return { published: true };
+      },
+      report: () => "Published the notice.",
+    });
+    const flags = createRegistry([publish, send], { ...registry.options, callers: ["cli"] });
+    const cli = harness({ flags });
+    expect(await cli.run("notices", "publish", "--yes")).toBe(1);
+    expect(JSON.parse(cli.stdout())).toMatchObject({ changed: "unknown" });
+    expect(cli.app.store.notices).toEqual(["published"]);
+  });
+});
+
+describe("createCli", () => {
+  it("throws for a cli.positional that names no input property", () => {
+    const operation = defineOperation<App>();
+    const lookup = operation({
+      name: "flags.lookup",
+      kind: "read",
+      description: "Looks up one flag by its name.",
+      input: toStandardJsonSchema(
+        v.object({ flag: v.pipe(v.string(), v.description("The flag name.")) }),
+      ),
+      run: (input) => ({ flag: input.flag }),
+      cli: { positional: ["flg"] },
+    });
+    const flags = createRegistry([lookup], { ...registry.options, callers: ["cli"] });
+    expect(() => createCli(flags, { context: () => ({ app: createApp() }) })).toThrow(
+      OperationDefinitionError,
+    );
   });
 });
