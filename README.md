@@ -543,10 +543,12 @@ A failure has a `code`, a `why` and, when there is one, a `fix`, in the shape of
 | `WHOCALLS_NOT_ALLOWED`       | 403         | 1             | `allow` refused. `needs` says what the caller lacks.                                                              |
 | `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | No person approved this input. `approvalUrl` says where.                                                          |
 | `WHOCALLS_TIMEOUT`           | 504         | 1             | The handler passed its `timeoutMs`, or the registry's.                                                            |
-| `WHOCALLS_FAILED`            | 500         | 1             | The handler threw something that is not an `OperationError`.                                                      |
+| `WHOCALLS_FAILED`            | 500         | 1             | The handler threw something that is not an `OperationError`. Its text goes to `onCall` only, never to the caller. |
 | `WHOCALLS_HOST_FAILED`       | 500         | 1             | Your `context`, `allow` or `approval.check` threw. The error's message is not shown, because it may hold a token. |
 
 When a caller has to act on a failure in code, such as show who holds a lock, the handler adds `details`, a JSON object: `new OperationError({ code, why, details: { holder } })`. It arrives as `result.failure.details` through every interface, the CLI's `--json` included. The CLI leaves it out of what a person reads.
+
+An `OperationError` is written for the caller, so its `why`, `fix` and `details` reach every interface. The text of any other error may hold a query or a token, so `WHOCALLS_FAILED` says only that the operation failed unexpectedly, and [`onCall`](#counting-real-usage) gets the error.
 
 A handler's own code gets exit code 1, and over HTTP the `status` its `OperationError` sets, as 404 for `FLAG_NOT_FOUND` above, or 500 without one. On the CLI, a name that matches no command is a usage error with `WHOCALLS_USAGE` and exit code 2, which is why the first two rows are 2.
 
@@ -896,7 +898,7 @@ It cannot see a name built at run time, a client passed around under another ide
 
 ### Counting real usage
 
-The check says what is served. `onCall` says what is used. It runs, awaited, after every call, with the interface, the user and actor, the parent operation for a nested call, and the `Result`. An error in it is swallowed.
+The check says what is served. `onCall` says what is used. It runs, awaited, after every call, with the interface, the user and actor, the parent operation for a nested call, the `Result`, and as `error` what the handler threw when it was not an `OperationError`. An error in `onCall` itself is swallowed.
 
 <!-- example: usage.ts -->
 
@@ -911,9 +913,11 @@ const counted = createRegistry([findFlags, clearCache], {
   name: "acme",
   version: "1.0.0",
   callers: ["cli", "mcp", "http", "ui"],
-  onCall: ({ caller, result }) => {
+  onCall: ({ caller, result, error }) => {
     const key = `${caller} ${result.operation}`;
     usage.set(key, (usage.get(key) ?? 0) + 1);
+    // The caller reads only that the call failed unexpectedly, so log the cause here.
+    if (error !== undefined) console.error(result.operation, error);
   },
 });
 

@@ -29,6 +29,11 @@ export interface CallEvent {
   /** The operation whose handler made this call through `ctx.call`. */
   parent?: string;
   result: Result;
+  /**
+   * What the handler or `report` threw when it was not an `OperationError`. Only the host gets it:
+   * the caller's failure says that the operation failed, since the text may hold a secret.
+   */
+  error?: unknown;
 }
 
 export interface RegistryOptions<App = unknown> {
@@ -137,7 +142,10 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     ctx: CallContext<App>,
     parent?: string,
   ): Promise<Result> {
-    const result = await pipeline(name, input, ctx, parent);
+    let unexpected: unknown;
+    const result = await pipeline(name, input, ctx, parent, (error) => {
+      unexpected = error;
+    });
     try {
       await options.onCall?.({
         caller: ctx.caller,
@@ -145,6 +153,7 @@ export function createRegistry<const Ops extends readonly Operation[]>(
         actor: ctx.actor,
         parent,
         result,
+        error: unexpected,
       });
     } catch {
       // Audit and counters must not change the result the caller gets.
@@ -157,6 +166,7 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     input: unknown,
     ctx: CallContext<App>,
     parent: string | undefined,
+    onUnexpected: (error: unknown) => void,
   ): Promise<Result> {
     const started = performance.now();
     const elapsed = () => Math.round(performance.now() - started);
@@ -278,9 +288,10 @@ export function createRegistry<const Ops extends readonly Operation[]>(
       if (error instanceof OperationError) {
         return fail(writesNothing ? "no" : (error.changed ?? "unknown"), error.failure);
       }
+      onUnexpected(error);
       return fail(changed, {
         code: "WHOCALLS_FAILED",
-        why: `${name} failed: ${error instanceof Error ? error.message : String(error)}`,
+        why: `${name} failed unexpectedly.`,
         fix:
           changed === "unknown"
             ? "Check what it changed before calling again."
@@ -294,10 +305,11 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     try {
       message = kept?.message ?? op.report?.(output, value);
     } catch (error) {
+      onUnexpected(error);
       // The handler already ran, so a throwing report must not read as "nothing changed".
       return fail(writesNothing || kept ? "no" : "unknown", {
         code: "WHOCALLS_FAILED",
-        why: `${name} ran, and its report failed: ${error instanceof Error ? error.message : String(error)}`,
+        why: `${name} ran, and its report failed unexpectedly.`,
         fix: "Check what it changed before calling again.",
       });
     }

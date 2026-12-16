@@ -241,10 +241,23 @@ describe("registry.call, in pipeline order", () => {
         throw new Error("no template");
       },
     });
-    const notes = createRegistry([add], { name: "notes", version: "1.0.0", callers: ["cli"] });
+    const events: CallEvent[] = [];
+    const notes = createRegistry([add], {
+      name: "notes",
+      version: "1.0.0",
+      callers: ["cli"],
+      onCall: (event) => void events.push(event),
+    });
     const ctx = operator();
     const result = failure(await notes.call("notes.add", {}, ctx));
-    expect(result).toMatchObject({ changed: "unknown", failure: { code: "WHOCALLS_FAILED" } });
+    expect(result).toMatchObject({
+      changed: "unknown",
+      failure: {
+        code: "WHOCALLS_FAILED",
+        why: "notes.add ran, and its report failed unexpectedly.",
+      },
+    });
+    expect(events.map((event) => event.error)).toEqual([new Error("no template")]);
     expect(ctx.app.store.notices).toEqual(["added"]);
   });
 
@@ -331,12 +344,12 @@ describe("running handlers", () => {
   it("7. a write that throws reports changed: unknown", async () => {
     const result = failure(
       await single("write", () => {
-        throw new Error("disk full");
+        throw new Error("disk full at sk-123");
       }).call("job.run", {}, ctx),
     );
     expect(result).toMatchObject({
       changed: "unknown",
-      failure: { code: "WHOCALLS_FAILED", why: "job.run failed: disk full" },
+      failure: { code: "WHOCALLS_FAILED", why: "job.run failed unexpectedly." },
     });
   });
 
@@ -453,6 +466,45 @@ describe("onCall", () => {
       result,
     });
     expect(events[0]?.result).toMatchObject({ operation: "notices.post", changed: "yes" });
+  });
+
+  it("gets the unexpected error the caller's failure leaves out, on the call that threw", async () => {
+    const operation = defineOperation<App>();
+    const input = toStandardJsonSchema(v.object({}));
+    const error = new Error("connect postgres://admin:sk-123@db");
+    const sync = operation({
+      name: "flags.sync",
+      kind: "read",
+      description: "Reads every flag from the database.",
+      input,
+      run: () => {
+        throw error;
+      },
+    });
+    const refresh = operation({
+      name: "flags.refresh",
+      kind: "read",
+      description: "Refreshes the flag list.",
+      input,
+      run: (_input, runCtx) => runCtx.call(sync, {}),
+    });
+    const events: CallEvent[] = [];
+    const audited = createRegistry([sync, refresh], {
+      name: "flags",
+      version: "1.0.0",
+      callers: ["cli"],
+      onCall: (event) => void events.push(event),
+    });
+    const result = failure(await audited.call("flags.refresh", {}, operator()));
+    expect(result.failure).toMatchObject({
+      code: "WHOCALLS_FAILED",
+      why: "flags.sync failed unexpectedly.",
+    });
+    expect(JSON.stringify(result)).not.toContain("sk-123");
+    expect(events.map((event) => [event.result.operation, event.error])).toEqual([
+      ["flags.sync", error],
+      ["flags.refresh", undefined],
+    ]);
   });
 
   it("swallows its errors", async () => {

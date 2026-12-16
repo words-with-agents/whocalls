@@ -8,9 +8,11 @@ const counted = createRegistry([findFlags, clearCache], {
   name: "acme",
   version: "1.0.0",
   callers: ["cli", "mcp", "http", "ui"],
-  onCall: ({ caller, result }) => {
+  onCall: ({ caller, result, error }) => {
     const key = `${caller} ${result.operation}`;
     usage.set(key, (usage.get(key) ?? 0) + 1);
+    // The caller reads only that the call failed unexpectedly, so log the cause here.
+    if (error !== undefined) console.error(result.operation, error);
   },
 });
 

@@ -570,7 +570,16 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
         }
         return await execute(args, out, io, length === 0 ? lead : words);
       } catch (error) {
-        return out.fail(error);
+        if (error instanceof FailureError) return out.fail(error);
+        // Anything else is the host's, such as a throwing `cli.format`, and its message may hold a secret.
+        return out.fail(
+          new FailureError(
+            failure("runtime", `${tool} failed unexpectedly: code of its host threw.`, {
+              code: "WHOCALLS_HOST_FAILED",
+              fix: "This is a bug in the host, not in the command. Check what it changed before running it again.",
+            }),
+          ),
+        );
       }
     },
   };

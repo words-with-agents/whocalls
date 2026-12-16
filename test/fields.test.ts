@@ -245,6 +245,38 @@ describe("cli.default", () => {
   });
 });
 
+describe("a cli.format that throws", () => {
+  it("fails without the error's text", async () => {
+    const list = defineOperation()({
+      name: "jobs.list",
+      kind: "read",
+      description: "Lists jobs.",
+      input: toStandardJsonSchema(v.object({})),
+      run: () => [],
+      cli: {
+        format: () => {
+          throw new Error("token sk-123");
+        },
+      },
+    });
+    const jobs = createRegistry([list], { name: "jobs", version: "1.0.0", callers: ["cli"] });
+    let printed = "";
+    const stream = { write: (chunk: string) => void (printed += chunk), isTTY: false };
+    const broken = createCli(jobs, {
+      context: () => ({ app: undefined }),
+      io: {
+        env: {},
+        stdin: Object.assign(new PassThrough(), { isTTY: false }).end(),
+        stdout: stream,
+        stderr: stream,
+      },
+    });
+    expect(await broken.run(["jobs", "list", "--format", "text"])).toBe(1);
+    expect(printed).toContain("WHOCALLS_HOST_FAILED");
+    expect(printed).not.toContain("sk-123");
+  });
+});
+
 describe("mcp.format", () => {
   it("replaces the text of a tool result and keeps the Result as structured content", async () => {
     const { call } = mcp();

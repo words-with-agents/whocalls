@@ -336,14 +336,14 @@ describe("a remote registry", () => {
       manifest,
       baseUrl: BASE,
       callers: ["cli"],
-      fetch: () => Promise.reject(new TypeError("fetch failed")),
+      fetch: () => Promise.reject(new TypeError("fetch failed with token sk-123")),
     });
     expect(await down.call("jobs.import", {}, ctx)).toMatchObject({
       ok: false,
       changed: "unknown",
       failure: {
         code: "WHOCALLS_REMOTE_FAILED",
-        why: `jobs.import could not reach ${BASE}: fetch failed`,
+        why: `jobs.import could not reach ${BASE}.`,
       },
     });
     const locked = createRemoteRegistry({

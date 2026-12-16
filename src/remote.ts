@@ -125,7 +125,7 @@ export function createRemoteRegistry<App = undefined>(
         body: JSON.stringify(input),
         signal: signals.length > 0 ? AbortSignal.any(signals) : undefined,
       });
-    } catch (error) {
+    } catch {
       if (timeout?.aborted) {
         return failed({
           code: "WHOCALLS_TIMEOUT",
@@ -138,7 +138,8 @@ export function createRemoteRegistry<App = undefined>(
       }
       return failed({
         code: "WHOCALLS_REMOTE_FAILED",
-        why: `${name} could not reach ${base}: ${error instanceof Error ? error.message : String(error)}`,
+        // Without the error's text: a host's own `fetch` may put a token or a query in it.
+        why: `${name} could not reach ${base}.`,
         fix: "Check that the remote is up and its URL is right, then call again.",
       });
     }

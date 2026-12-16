@@ -132,6 +132,8 @@ interface CallEvent {
   /** The operation whose handler made this call through `ctx.call`. */
   parent?: string;
   result: Result;
+  /** What the handler or `report` threw when it was not an `OperationError`. Only the host gets it. */
+  error?: unknown;
 }
 
 // What the typed client reads from `typeof registry`.
@@ -140,7 +142,7 @@ type OperationInput<R, Name>;         // what a caller sends, before validation
 type OperationOutput<R, Name>;        // the handler's output
 ```
 
-`onCall` is awaited, so an audit write lands before the caller gets its result, and it receives nested calls too, with `parent` set.
+`onCall` is awaited, so an audit write lands before the caller gets its result, and it receives nested calls too, with `parent` set. It is the one place an unexpected error's text goes: `error` is set on the call whose handler or `report` threw it, and not on the outer call that passes the nested failure on.
 
 `createRegistry` throws an `OperationDefinitionError` naming the operation when:
 
@@ -198,8 +200,8 @@ The pipeline, in order. The first failing step returns its failure.
 4. Read-only: `WHOCALLS_READ_ONLY`.
 5. `allow` of the registry, then of the operation: `WHOCALLS_NOT_ALLOWED`, with `needs`.
 6. Approval, when `approval` is `"person"` or its predicate returns true, unless `ctx.confirmedByPerson`: `approval.check({ operation, inputHash, input, ctx })`. False gives `WHOCALLS_APPROVAL_REQUIRED` with `approvalUrl` when `approval.url` exists. `inputHash` is the SHA-256, in hex, of the operation name, a line break, and the validated input as `JSON.stringify` with every object's keys sorted.
-7. Run, with `ctx.signal` joined with the timeout: the operation's `timeoutMs`, else the registry's, which a `longRunning` operation skips. A timeout gives `WHOCALLS_TIMEOUT` with the elapsed time and the limit. Any other throw gives `WHOCALLS_FAILED`, or the thrown `OperationError`'s own code, why and fix.
-8. Report: `report(output, input)` becomes `message`. A throwing `report` gives `WHOCALLS_FAILED` with the `changed` of a throwing handler, since the handler already ran.
+7. Run, with `ctx.signal` joined with the timeout: the operation's `timeoutMs`, else the registry's, which a `longRunning` operation skips. A timeout gives `WHOCALLS_TIMEOUT` with the elapsed time and the limit. A thrown `OperationError` gives its own code, why and fix, which its author wrote for the caller. Any other throw gives `WHOCALLS_FAILED` with a `why` that names the operation and says it failed unexpectedly, without the error's text, which may hold a token or a query: the error goes to `onCall` as `error`.
+8. Report: `report(output, input)` becomes `message`. A throwing `report` gives `WHOCALLS_FAILED`, also without the error's text, with the `changed` of a throwing handler, since the handler already ran.
 
 `registry.call` is typed by name: with a literal operation name of the registry, `input` is that operation's `OperationInput` and the result is `ResultOf<OperationOutput, Kind>`, so a wrong input is a type error. A name known only as a `string` keeps `input: unknown` and `Result`. The types do not replace validation: the pipeline still validates every input, since adapters and models send what the types never saw.
 
@@ -219,7 +221,7 @@ type HostContext<App> = Omit<CallContext<App>, "caller" | "confirmedByPerson">;
 ```
 
 - Each adapter builds the call context from the host's with one function, which sets `caller` and deletes `confirmedByPerson` at run time too, so a cast or plain JavaScript cannot approve a call through the context.
-- A `context`, `allow` or `approval.check` that throws fails the call with one `Result`: `WHOCALLS_HOST_FAILED`, `changed: "no"`, and a `why` without the error's message, which may hold a token or a query. HTTP answers it with 500, the CLI with exit code 1, MCP `tools/call` with an `isError` tool result.
+- A `context`, `allow` or `approval.check` that throws fails the call with one `Result`: `WHOCALLS_HOST_FAILED`, `changed: "no"`, and a `why` without the error's message, which may hold a token or a query. HTTP answers it with 500, the CLI with exit code 1, MCP `tools/call` with an `isError` tool result. The CLI answers any other throw of host code, such as `cli.format`, with the same code and no text either.
 - Each adapter has a static, synchronous `surface(): SurfaceEntry[]` for `checkInterfaces`: what it serves, ignoring `allow` and read-only mode, which depend on who asks.
 
 ```ts
@@ -333,7 +335,7 @@ createRemoteRegistry<App = undefined>({
 ```
 
 - `operations` are the manifest's `operations` and `denied`, as definitions the adapters serve: the fields the manifest carries, an input whose JSON Schema is the manifest's and whose `validate` passes the value on, `approval: "person"` for `approval: true`, and a `run` that throws, since nothing runs here. `options` is the manifest's name and version and the given `callers`. No definition rule runs here; the app's registry checked them.
-- `call` answers an unknown name with `WHOCALLS_UNKNOWN_OPERATION` and an operation excluded for `ctx.caller`, `via` included, with `WHOCALLS_EXCLUDED`, without a request, since the app sees the caller `http`. Otherwise it posts the input as it is to `<base>/<name>` with `headers({ ctx, call })`, `whocalls-read-only: 1` when `ctx.readOnly`, and `ctx.signal` joined with `timeoutMs`, which a `longRunning` operation skips. A body that is a `Result` is returned as it is, whatever the status, so a 202 is a success. An entry with `outputSchema` becomes an operation with that `output`. A fetch that throws gives `WHOCALLS_REMOTE_FAILED`, or `WHOCALLS_TIMEOUT` past the limit; a body that is not a `Result` gives `WHOCALLS_REMOTE_FAILED` with the response's status, or 502 for a 2xx or 3xx. These are `changed: "unknown"` for a write, since the request may have reached the handler.
+- `call` answers an unknown name with `WHOCALLS_UNKNOWN_OPERATION` and an operation excluded for `ctx.caller`, `via` included, with `WHOCALLS_EXCLUDED`, without a request, since the app sees the caller `http`. Otherwise it posts the input as it is to `<base>/<name>` with `headers({ ctx, call })`, `whocalls-read-only: 1` when `ctx.readOnly`, and `ctx.signal` joined with `timeoutMs`, which a `longRunning` operation skips. A body that is a `Result` is returned as it is, whatever the status, so a 202 is a success. An entry with `outputSchema` becomes an operation with that `output`. A fetch that throws gives `WHOCALLS_REMOTE_FAILED`, without the error's text, or `WHOCALLS_TIMEOUT` past the limit; a body that is not a `Result` gives `WHOCALLS_REMOTE_FAILED` with the response's status, or 502 for a 2xx or 3xx. These are `changed: "unknown"` for a write, since the request may have reached the handler.
 - `call.inputHash` is `inputHash` over the input as sent, so a proof signed over it matches the app's `ApprovalRequest` when validation keeps the input as it is. `confirmedByPerson` is never sent: the `headers` function turns it into a proof the app's `approval.check` verifies.
 - `list` and `denied` read `GET <base>` with `headers({ ctx })` for each call and keep the entries this process has an operation for and serves to `ctx.caller`. A manifest read that is not 2xx throws, which the adapters treat as a throwing host.
 - The functions of a definition stay in the app: `mcp.format`, `cli.format`, `readOnlyWhen`, `allow`, `approval`, `report` and `run`.
