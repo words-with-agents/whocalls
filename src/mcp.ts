@@ -1,1 +1,653 @@
-export {};
+// An MCP server over JSON-RPC 2.0, with no SDK. It speaks the stateless revision 2026-07-28
+// (`server/discover`, `_meta` on every request) and the two `initialize` revisions before it.
+import { CATALOG_TOOLS, toolHints, type McpTool } from "./interfaces.ts";
+import {
+  OperationDefinitionError,
+  type CallContext,
+  type Failure,
+  type Operation,
+  type Result,
+} from "./operation.ts";
+import type { Registry } from "./registry.ts";
+
+export type { McpTool, McpToolAnnotations } from "./interfaces.ts";
+
+/** What the host knows about the caller. MCP never sets `confirmedByPerson`: a model cannot approve. */
+export type McpCallContext<App> = Omit<CallContext<App>, "caller" | "confirmedByPerson">;
+
+export interface McpServerOptions<App> {
+  version: string;
+  instructions?: string;
+  /** The call context for an HTTP request, or for stdio, where `request` is undefined. */
+  context(request: Request | undefined): McpCallContext<App> | Promise<McpCallContext<App>>;
+  /** Origins a browser may call `fetch` from besides the server's own. Requests without an `Origin` header pass. */
+  origins?: string[];
+}
+
+export interface McpStdio {
+  input: ReadableStream<Uint8Array>;
+  output: WritableStream<Uint8Array>;
+}
+
+export type JsonRpcId = string | number;
+
+export interface JsonRpcError {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+export type JsonRpcResponse =
+  | { jsonrpc: "2.0"; id: JsonRpcId; result: Record<string, unknown> }
+  | { jsonrpc: "2.0"; id: JsonRpcId | null; error: JsonRpcError };
+
+export interface McpServer {
+  /** Streamable HTTP, stateless: one JSON-RPC message per POST, answered with JSON. */
+  fetch(request: Request): Promise<Response>;
+  /** One JSON-RPC message in, its response out; `undefined` for a notification. */
+  handle(message: unknown, request?: Request): Promise<JsonRpcResponse | undefined>;
+  /** Serves newline-delimited JSON-RPC until the input ends, on the process's stdin and stdout by default. */
+  stdio(io?: McpStdio): Promise<void>;
+  /** The `tools/list` result for the context of `request`, or the stdio context. */
+  listTools(request?: Request): Promise<McpTool[]>;
+}
+
+const MODERN = "2026-07-28";
+const LEGACY = ["2025-11-25", "2025-06-18"];
+const URL_ELICITATION_SINCE = "2025-11-25";
+const VERSIONS = [MODERN, ...LEGACY];
+const META = {
+  version: "io.modelcontextprotocol/protocolVersion",
+  capabilities: "io.modelcontextprotocol/clientCapabilities",
+  serverInfo: "io.modelcontextprotocol/serverInfo",
+};
+
+const PARSE_ERROR = -32700;
+const INVALID_REQUEST = -32600;
+const METHOD_NOT_FOUND = -32601;
+const INVALID_PARAMS = -32602;
+const INTERNAL_ERROR = -32603;
+const HEADER_MISMATCH = -32020;
+const UNSUPPORTED_VERSION = -32022;
+const URL_ELICITATION_REQUIRED = -32042;
+
+/** What a stdio connection remembers from `initialize`; HTTP and `handle` start each message empty. */
+interface Session {
+  version?: string;
+  urlElicitation?: boolean;
+}
+
+/** How a call that needs a person's approval sends the approval URL to the client. */
+type ApprovalChannel = "input-required" | "elicitation-error" | "result";
+
+type Outcome = { result: Record<string, unknown> } | { error: JsonRpcError };
+
+export function createMcpServer<App>(
+  registry: Registry<App>,
+  options: McpServerOptions<App>,
+): McpServer {
+  /** Tool name to operation name. */
+  const tools = new Map<string, string>();
+  for (const op of registry.operations) {
+    if (!op.mcp || "via" in op.mcp) continue;
+    // Converted once here too, so an input that is not an object fails at startup, not at tools/list.
+    inputSchemaOf(op);
+    if ("tool" in op.mcp) tools.set(op.mcp.tool, op.name);
+  }
+  const catalog = registry.operations.filter((op) => op.mcp && "catalog" in op.mcp);
+  const catalogTools = new Set<string>(
+    catalog.length === 0
+      ? []
+      : [
+          CATALOG_TOOLS.search,
+          CATALOG_TOOLS.describe,
+          CATALOG_TOOLS.runRead,
+          ...(catalog.some((op) => op.kind !== "read") ? [CATALOG_TOOLS.runWrite] : []),
+        ],
+  );
+  const serverInfo = { name: registry.options.name, version: options.version };
+  const instructions =
+    options.instructions === undefined ? {} : { instructions: options.instructions };
+
+  async function callContext(request: Request | undefined): Promise<CallContext<App>> {
+    const ctx = await options.context(request);
+    // Closing the response stream cancels an HTTP request in MCP, so the handler sees it.
+    return { ...ctx, caller: "mcp", signal: ctx.signal ?? request?.signal };
+  }
+
+  function toolsFor(ctx: CallContext<App>): McpTool[] {
+    const listed = registry.list(ctx);
+    const list: McpTool[] = [];
+    for (const op of listed) {
+      if (!op.mcp || !("tool" in op.mcp)) continue;
+      const { tool, title } = op.mcp;
+      list.push({
+        name: tool,
+        title,
+        description: op.description,
+        inputSchema: inputSchemaOf(op),
+        annotations: { title, ...toolHints(op) },
+      });
+    }
+    const listedCatalog = listed.filter((op) => op.mcp && "catalog" in op.mcp);
+    if (listedCatalog.length > 0) list.push(...catalogToolList(listedCatalog, ctx));
+    return list;
+  }
+
+  function catalogToolList(listed: Operation<App>[], ctx: CallContext<App>): McpTool[] {
+    const groups = [...new Set(listed.map((op) => op.name.split(".")[0]))].join(", ");
+    const writes = listed.filter((op) => op.kind !== "read");
+    const run = (name: string, description: string): McpTool => ({
+      name,
+      description,
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "The operation name, such as flags.export." },
+          input: {
+            type: "object",
+            description: "The operation's input, as describe_operation gives its schema.",
+          },
+        },
+        required: ["name"],
+        additionalProperties: false,
+      },
+    });
+    const list: McpTool[] = [
+      {
+        name: CATALOG_TOOLS.search,
+        title: "Search operations",
+        description: `Searches the ${registry.options.name} operations that have no tool of their own, in these groups: ${groups}. Returns each match's name, kind and summary. Read one with ${CATALOG_TOOLS.describe} before running it.`,
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: {
+              type: "string",
+              description: "Words to find in names and summaries. Leave it out to list them all.",
+            },
+          },
+          additionalProperties: false,
+        },
+        annotations: { title: "Search operations", readOnlyHint: true },
+      },
+      {
+        name: CATALOG_TOOLS.describe,
+        title: "Describe an operation",
+        description: `Returns what a catalog operation does, when it declines, and the JSON Schema of its input. Find names with ${CATALOG_TOOLS.search}.`,
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "The operation name, such as flags.export." },
+          },
+          required: ["name"],
+          additionalProperties: false,
+        },
+        annotations: { title: "Describe an operation", readOnlyHint: true },
+      },
+      {
+        ...run(
+          CATALOG_TOOLS.runRead,
+          `Runs a catalog operation that only reads. The call is read-only, so an operation that writes is refused; use ${CATALOG_TOOLS.runWrite} for those.`,
+        ),
+        title: "Run a read operation",
+        annotations: { title: "Run a read operation", readOnlyHint: true },
+      },
+    ];
+    // A write tool in a read-only session, or with no write behind it, is one more tool a model can misuse.
+    if (writes.length > 0 && !ctx.readOnly) {
+      list.push({
+        ...run(
+          CATALOG_TOOLS.runWrite,
+          `Runs a catalog operation that writes: ${writes.map((op) => op.name).join(", ")}. Describe it first; the result says whether anything changed.`,
+        ),
+        title: "Run a write operation",
+        annotations: {
+          title: "Run a write operation",
+          readOnlyHint: false,
+          destructiveHint: writes.some((op) => op.kind === "destructive"),
+          idempotentHint: false,
+        },
+      });
+    }
+    return list;
+  }
+
+  async function callTool(
+    params: Record<string, unknown>,
+    request: Request | undefined,
+    approval: ApprovalChannel,
+  ): Promise<Outcome> {
+    const { name, arguments: args = {} } = params;
+    if (typeof name !== "string") return invalidParams("tools/call needs params.name, a string.");
+    if (!isRecord(args)) return invalidParams("tools/call params.arguments must be an object.");
+    const op = tools.get(name);
+    if (!op && !catalogTools.has(name)) {
+      return { error: { code: INVALID_PARAMS, message: `Unknown tool: ${name}` } };
+    }
+    const ctx = await callContext(request);
+    if (op) return answer(await registry.call(op, args, ctx), approval);
+
+    if (name === CATALOG_TOOLS.search) {
+      const query = args.query ?? "";
+      if (typeof query !== "string") return invalidArgument(name, "query", "a string");
+      const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+      const operations = listedCatalog(ctx)
+        .filter((candidate) => {
+          const text = `${candidate.name} ${candidate.summary}`.toLowerCase();
+          return words.every((word) => text.includes(word));
+        })
+        .map(({ name: operation, kind, summary }) => ({ name: operation, kind, summary }));
+      return data({ operations });
+    }
+
+    const target = args.name;
+    if (typeof target !== "string") return invalidArgument(name, "name", "a string");
+    const found = listedCatalog(ctx).find((candidate) => candidate.name === target);
+    if (name === CATALOG_TOOLS.describe) {
+      if (!found) return answer(notInCatalog(name, target), approval);
+      const { kind, summary, description } = found;
+      return data({ name: target, kind, summary, description, inputSchema: inputSchemaOf(found) });
+    }
+
+    const input = args.input ?? {};
+    if (!isRecord(input)) return invalidArgument(name, "input", "an object");
+    if (!found) return answer(notInCatalog(name, target), approval);
+    const readOnly = name === CATALOG_TOOLS.runRead || ctx.readOnly;
+    return answer(await registry.call(target, input, { ...ctx, readOnly }), approval);
+  }
+
+  function listedCatalog(ctx: CallContext<App>): Operation<App>[] {
+    return registry.list(ctx).filter((op) => op.mcp && "catalog" in op.mcp);
+  }
+
+  async function respond(
+    message: unknown,
+    session: Session,
+    request?: Request,
+  ): Promise<JsonRpcResponse | undefined> {
+    if (!isRecord(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
+      return failure(null, {
+        code: INVALID_REQUEST,
+        message: "Invalid Request: expected a JSON-RPC 2.0 request or notification.",
+      });
+    }
+    const { id, method } = message;
+    // Notifications (initialized, cancelled) need no answer from a server that keeps no streams.
+    if (id === undefined) return undefined;
+    if (typeof id !== "string" && typeof id !== "number") {
+      return failure(null, {
+        code: INVALID_REQUEST,
+        message: "Invalid Request: id must be a string or a number.",
+      });
+    }
+    const params = message.params ?? {};
+    if (!isRecord(params))
+      return failure(id, { code: INVALID_PARAMS, message: "params must be an object." });
+
+    let outcome: Outcome;
+    try {
+      outcome = await dispatch(method, params, session, request);
+    } catch {
+      // A throwing context or allow is the host's bug, and its message may hold secrets: the
+      // client gets a plain JSON-RPC error instead of a dropped request.
+      outcome = {
+        error: { code: INTERNAL_ERROR, message: `Internal error while answering ${method}.` },
+      };
+    }
+    return "error" in outcome
+      ? failure(id, outcome.error)
+      : { jsonrpc: "2.0", id, result: outcome.result };
+  }
+
+  async function dispatch(
+    method: string,
+    params: Record<string, unknown>,
+    session: Session,
+    request: Request | undefined,
+  ): Promise<Outcome> {
+    const meta = isRecord(params._meta) ? params._meta : undefined;
+    const version = meta?.[META.version];
+    if (version !== undefined) {
+      if (version !== MODERN) return { error: unsupportedVersion(version) };
+      const capabilities = meta?.[META.capabilities];
+      if (!isRecord(capabilities)) {
+        return invalidParams(
+          `A ${MODERN} request carries _meta["${META.capabilities}"], an object.`,
+        );
+      }
+      const complete = (outcome: Outcome): Outcome =>
+        "result" in outcome ? { result: { resultType: "complete", ...outcome.result } } : outcome;
+      switch (method) {
+        case "server/discover":
+          return complete({
+            result: {
+              supportedVersions: [MODERN],
+              capabilities: { tools: {} },
+              ...instructions,
+              _meta: { [META.serverInfo]: serverInfo },
+            },
+          });
+        case "tools/list":
+          return complete({ result: { tools: toolsFor(await callContext(request)) } });
+        case "tools/call": {
+          const retried = isRecord(params.inputResponses);
+          const channel = !retried && hasUrlElicitation(capabilities) ? "input-required" : "result";
+          return complete(await callTool(params, request, channel));
+        }
+      }
+      return methodNotFound(method);
+    }
+
+    switch (method) {
+      case "initialize": {
+        const requested = params.protocolVersion;
+        if (typeof requested !== "string")
+          return invalidParams("initialize needs params.protocolVersion.");
+        session.version = LEGACY.includes(requested) ? requested : URL_ELICITATION_SINCE;
+        session.urlElicitation =
+          isRecord(params.capabilities) && hasUrlElicitation(params.capabilities);
+        return {
+          result: {
+            protocolVersion: session.version,
+            capabilities: { tools: {} },
+            serverInfo,
+            ...instructions,
+          },
+        };
+      }
+      case "ping":
+        return { result: {} };
+      case "tools/list":
+        return { result: { tools: toolsFor(await callContext(request)) } };
+      case "tools/call":
+        return callTool(
+          params,
+          request,
+          session.version === URL_ELICITATION_SINCE && session.urlElicitation
+            ? "elicitation-error"
+            : "result",
+        );
+    }
+    return methodNotFound(method);
+  }
+
+  return {
+    async fetch(request) {
+      const origin = request.headers.get("origin");
+      if (
+        origin !== null &&
+        origin !== new URL(request.url).origin &&
+        !options.origins?.includes(origin)
+      ) {
+        return json(
+          403,
+          failure(null, {
+            code: INVALID_REQUEST,
+            message: `Forbidden: origin ${origin} may not call this server.`,
+          }),
+        );
+      }
+      // No GET stream and no sessions to DELETE: every answer comes back on its POST.
+      if (request.method !== "POST")
+        return new Response(null, { status: 405, headers: { allow: "POST" } });
+      let message: unknown;
+      try {
+        message = JSON.parse(await request.text());
+      } catch {
+        // The body is the client's to fix; the error says so instead of throwing at the host.
+        return json(
+          400,
+          failure(null, { code: PARSE_ERROR, message: "Parse error: the body is not JSON." }),
+        );
+      }
+      if (Array.isArray(message)) {
+        return json(
+          400,
+          failure(null, {
+            code: INVALID_REQUEST,
+            message: "Invalid Request: batches are not supported; send one message per request.",
+          }),
+        );
+      }
+      const refused = checkHeaders(message, request);
+      if (refused) return json(400, failure(null, refused));
+      const response = await respond(message, {}, request);
+      if (!response) return new Response(null, { status: 202 });
+      return json(statusOf(response, protocolVersionOf(message) !== undefined), response);
+    },
+
+    handle: (message, request) => respond(message, {}, request),
+
+    async stdio(io) {
+      const { input, output } = io ?? (await processStdio());
+      const writer = output.getWriter();
+      const encoder = new TextEncoder();
+      const session: Session = {};
+      const pending = new Set<Promise<void>>();
+      const send = async (response: JsonRpcResponse | undefined) => {
+        if (response) await writer.write(encoder.encode(`${JSON.stringify(response)}\n`));
+      };
+      // Requests run side by side, so a slow tool does not hold up the next message.
+      const receive = (line: string) => {
+        if (!line.trim()) return;
+        let message: unknown;
+        try {
+          message = JSON.parse(line);
+        } catch {
+          // A broken line gets its error and the connection keeps going, as JSON-RPC asks.
+          message = undefined;
+        }
+        const reply =
+          message === undefined
+            ? send(
+                failure(null, { code: PARSE_ERROR, message: "Parse error: the line is not JSON." }),
+              )
+            : Array.isArray(message)
+              ? send(
+                  failure(null, {
+                    code: INVALID_REQUEST,
+                    message: "Invalid Request: batches are not supported.",
+                  }),
+                )
+              : respond(message, session).then(send);
+        pending.add(reply);
+        void reply.finally(() => pending.delete(reply));
+      };
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for await (const bytes of input) {
+        buffer += decoder.decode(bytes, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        lines.forEach(receive);
+      }
+      receive(buffer);
+      await Promise.all(pending);
+      await writer.close();
+    },
+
+    listTools: async (request) => toolsFor(await callContext(request)),
+  };
+}
+
+/** The tool result for a pipeline result: the message or output as text, the `Result` as structured content. */
+function answer(result: Result, approval: ApprovalChannel): Outcome {
+  if (!result.ok) {
+    const url = result.failure.approvalUrl;
+    if (result.failure.code === "WHOCALLS_APPROVAL_REQUIRED" && url && approval !== "result") {
+      return approval === "input-required"
+        ? {
+            result: {
+              resultType: "input_required",
+              inputRequests: {
+                approval: {
+                  method: "elicitation/create",
+                  params: { mode: "url", url, message: result.failure.why },
+                },
+              },
+            },
+          }
+        : {
+            error: {
+              code: URL_ELICITATION_REQUIRED,
+              message: result.failure.why,
+              data: {
+                elicitations: [
+                  {
+                    mode: "url",
+                    elicitationId: crypto.randomUUID(),
+                    url,
+                    message: result.failure.why,
+                  },
+                ],
+              },
+            },
+          };
+    }
+  }
+  const text = result.ok
+    ? (result.message ?? JSON.stringify(result.output ?? null))
+    : failureText(result);
+  return {
+    result: {
+      content: [{ type: "text", text }],
+      structuredContent: result,
+      ...(result.ok ? {} : { isError: true }),
+    },
+  };
+}
+
+function failureText(result: Extract<Result, { ok: false }>): string {
+  const { code, why, fix } = result.failure;
+  return [`${code}: ${why}`, ...(fix ? [`fix: ${fix}`] : []), `changed: ${result.changed}`].join(
+    "\n",
+  );
+}
+
+function data(value: Record<string, unknown>): Outcome {
+  return {
+    result: { content: [{ type: "text", text: JSON.stringify(value) }], structuredContent: value },
+  };
+}
+
+function refusal(operation: string, failure: Failure): Result {
+  return { ok: false, operation, changed: "no", failure, durationMs: 0 };
+}
+
+function notInCatalog(tool: string, name: string): Result {
+  return refusal(tool, {
+    code: "WHOCALLS_NOT_IN_CATALOG",
+    why: `${name} is not a catalog operation this caller can use.`,
+    fix: `Find catalog operations with ${CATALOG_TOOLS.search}; an operation with its own tool is called through that tool.`,
+  });
+}
+
+function invalidArgument(tool: string, path: string, expected: string): Outcome {
+  return answer(
+    refusal(tool, {
+      code: "WHOCALLS_INVALID_INPUT",
+      why: `${tool} rejected its input: ${path}: expected ${expected}.`,
+      fix: "Correct each field in `issues` and call again.",
+      issues: [{ path, message: `expected ${expected}` }],
+    }),
+    "result",
+  );
+}
+
+function invalidParams(message: string): Outcome {
+  return { error: { code: INVALID_PARAMS, message } };
+}
+
+function methodNotFound(method: string): Outcome {
+  return { error: { code: METHOD_NOT_FOUND, message: `Method not found: ${method}` } };
+}
+
+function unsupportedVersion(requested: unknown): JsonRpcError {
+  return {
+    code: UNSUPPORTED_VERSION,
+    message: "Unsupported protocol version",
+    data: { supported: VERSIONS, requested },
+  };
+}
+
+function failure(id: JsonRpcId | null, error: JsonRpcError): JsonRpcResponse {
+  return { jsonrpc: "2.0", id, error };
+}
+
+function hasUrlElicitation(capabilities: Record<string, unknown>): boolean {
+  return isRecord(capabilities.elicitation) && isRecord(capabilities.elicitation.url);
+}
+
+function protocolVersionOf(message: unknown): unknown {
+  if (!isRecord(message) || !isRecord(message.params) || !isRecord(message.params._meta))
+    return undefined;
+  return message.params._meta[META.version];
+}
+
+/** The Streamable HTTP header rules: the headers repeat the body for 2026-07-28, and name a known version before it. */
+function checkHeaders(message: unknown, request: Request): JsonRpcError | undefined {
+  const header = request.headers.get("mcp-protocol-version");
+  const version = protocolVersionOf(message);
+  if (version === undefined) {
+    return header !== null && !VERSIONS.includes(header) ? unsupportedVersion(header) : undefined;
+  }
+  // An unsupported version is answered by the dispatcher, with the versions this server speaks.
+  if (version !== MODERN || !isRecord(message)) return undefined;
+  const params = isRecord(message.params) ? message.params : {};
+  const expected: [string, unknown][] = [
+    ["MCP-Protocol-Version", version],
+    ["Mcp-Method", message.method],
+    ...(message.method === "tools/call"
+      ? [["Mcp-Name", params.name] satisfies [string, unknown]]
+      : []),
+  ];
+  for (const [name, value] of expected) {
+    const sent = request.headers.get(name);
+    if (sent !== value) {
+      return {
+        code: HEADER_MISMATCH,
+        message: `Header mismatch: ${name} header value '${sent ?? ""}' does not match body value '${String(value)}'`,
+      };
+    }
+  }
+  return undefined;
+}
+
+function statusOf(response: JsonRpcResponse, modern: boolean): number {
+  if (!("error" in response) || !modern) return 200;
+  switch (response.error.code) {
+    case METHOD_NOT_FOUND:
+      return 404;
+    case INTERNAL_ERROR:
+      return 500;
+  }
+  return 400;
+}
+
+function json(status: number, body: JsonRpcResponse): Response {
+  return Response.json(body, { status });
+}
+
+function inputSchemaOf(op: Operation<never>): McpTool["inputSchema"] {
+  const schema = op.input["~standard"].jsonSchema.input({ target: "draft-2020-12" });
+  if (schema.type !== "object") {
+    throw new OperationDefinitionError(
+      op.name,
+      'an MCP tool takes an object, so its input schema needs type "object".',
+    );
+  }
+  return { ...schema, type: "object" };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// The one Node import: loaded only when stdio runs without streams, so fetch stays web-platform only.
+async function processStdio(): Promise<McpStdio> {
+  const [{ Readable, Writable }, { default: process }] = await Promise.all([
+    import("node:stream"),
+    import("node:process"),
+  ]);
+  return { input: Readable.toWeb(process.stdin), output: Writable.toWeb(process.stdout) };
+}
