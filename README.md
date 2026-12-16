@@ -166,6 +166,14 @@ A person at a terminal reads the message. A pipe, or `--json`, gets the full `Re
 
 `acme --help` lists the commands, `acme flags set --help` describes one, and `--input <json | @file | ->` passes the whole input.
 
+The `cli` entry of an operation shapes its command:
+
+- `command` replaces the name's segments, and `positional` names input properties taken in order from the words after it.
+- `default: true` makes the group run it too: with it on `flags.find`, `acme flags` finds flags, and `acme flags --help` lists the group with `flags find` marked `(default)`. One per group, and only on a command of two or more words.
+- `format(output)` is what a successful call prints instead of the message or the output as JSON. `--json` and a pipe still get the `Result`.
+
+An operation with `longRunning: true` can take minutes. Its help says so, and a person at a terminal sees a line saying so once the call passes two seconds. The registry's `timeoutMs` stops any other operation that runs longer; an operation's own `timeoutMs` applies to it either way.
+
 ### MCP server
 
 <!-- example: mcp.ts -->
@@ -327,6 +335,8 @@ export const registry = createRegistry([find, set, notice, exportFlags, rotate],
 
 `exclude` takes any caller (`cli`, `http`, `ui`) the same way. The design behind this is in [design/design.md](design/design.md).
 
+A tool or catalog entry can also take `format(output)`, the text of a successful result in place of the message or the output as JSON; `structuredContent` keeps the `Result`. `openWorld: true` on an operation says it reaches outside the app, such as a third-party API, and `false` that it stays inside; MCP serves it as `openWorldHint`, and leaves the hint out when it is unset, which MCP reads as `true`. A `longRunning` operation's description tells the model to wait for its result instead of calling it again.
+
 ## Approval
 
 A model cannot approve its own call. There is no `confirm`, `approved` or `force` field in an input, and an adapter never reads one.
@@ -484,7 +494,7 @@ A failure has a `code`, a `why` and, when there is one, a `fix`, in the shape of
 | `WHOCALLS_READ_ONLY`         | 403         | 1             | Read-only mode, and the operation writes.                                                                         |
 | `WHOCALLS_NOT_ALLOWED`       | 403         | 1             | `allow` refused. `needs` says what the caller lacks.                                                              |
 | `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | No person approved this input. `approvalUrl` says where.                                                          |
-| `WHOCALLS_TIMEOUT`           | 504         | 1             | The handler passed `timeoutMs`.                                                                                   |
+| `WHOCALLS_TIMEOUT`           | 504         | 1             | The handler passed its `timeoutMs`, or the registry's.                                                            |
 | `WHOCALLS_FAILED`            | 500         | 1             | The handler threw something that is not an `OperationError`.                                                      |
 | `WHOCALLS_HOST_FAILED`       | 500         | 1             | Your `context`, `allow` or `approval.check` threw. The error's message is not shown, because it may hold a token. |
 
@@ -593,19 +603,19 @@ export const { problems } = checkInterfaces(registry, {
 
 These are the problem codes:
 
-| Code                       | Severity | Meaning                                                                                           |
-| -------------------------- | -------- | ------------------------------------------------------------------------------------------------- |
-| `MISSING`                  | error    | An operation is neither reachable nor excluded on a caller the registry serves.                   |
-| `EXCLUDED_BUT_SERVED`      | error    | An interface serves an operation the registry excludes for it.                                    |
-| `UNKNOWN_ENTRY`            | error    | An interface serves a tool, command, route or action that maps to no operation and has no reason. |
-| `UNKNOWN_OPERATION`        | error    | An entry names an operation the registry does not have.                                           |
-| `NO_SURFACE`               | error    | The registry serves a caller and the check got no surface for it.                                 |
-| `MULTI_OPERATION_ACTION`   | warning  | A UI action reaches several writes, which suggests a missing job.                                 |
-| `MCP_HINT_MISMATCH`        | error    | A tool's `readOnlyHint`, `destructiveHint` or `idempotentHint` disagrees with its operation.      |
-| `MCP_UNDESCRIBED_PROPERTY` | warning  | A top-level input property of a tool has no description.                                          |
-| `MCP_TOO_MANY_TOOLS`       | warning  | The server lists more than 30 tools.                                                              |
-| `HANDLER_RAN`              | error    | From `checkBoundary`: a handler ran for a context that `allow` refuses.                           |
-| `NOT_REACHED`              | warning  | From `checkBoundary`: the probe's input failed validation, so `allow` was never reached.          |
+| Code                       | Severity | Meaning                                                                                                       |
+| -------------------------- | -------- | ------------------------------------------------------------------------------------------------------------- |
+| `MISSING`                  | error    | An operation is neither reachable nor excluded on a caller the registry serves.                               |
+| `EXCLUDED_BUT_SERVED`      | error    | An interface serves an operation the registry excludes for it.                                                |
+| `UNKNOWN_ENTRY`            | error    | An interface serves a tool, command, route or action that maps to no operation and has no reason.             |
+| `UNKNOWN_OPERATION`        | error    | An entry names an operation the registry does not have.                                                       |
+| `NO_SURFACE`               | error    | The registry serves a caller and the check got no surface for it.                                             |
+| `MULTI_OPERATION_ACTION`   | warning  | A UI action reaches several writes, which suggests a missing job.                                             |
+| `MCP_HINT_MISMATCH`        | error    | A tool's `readOnlyHint`, `destructiveHint`, `idempotentHint` or `openWorldHint` disagrees with its operation. |
+| `MCP_UNDESCRIBED_PROPERTY` | warning  | A top-level input property of a tool has no description.                                                      |
+| `MCP_TOO_MANY_TOOLS`       | warning  | The server lists more than 30 tools.                                                                          |
+| `HANDLER_RAN`              | error    | From `checkBoundary`: a handler ran for a context that `allow` refuses.                                       |
+| `NOT_REACHED`              | warning  | From `checkBoundary`: the probe's input failed validation, so `allow` was never reached.                      |
 
 Pass `mcpToolList: checkMcpToolList` from [is-mcp-ok](https://github.com/words-with-agents/is-mcp-ok) in the options to add its findings.
 
@@ -706,6 +716,8 @@ export const { problems } = checkInterfaces(registry, {
 ```
 
 An entry that lives on one interface only, such as a tool that reaches no operation, says why with `{ id, only: reason }`.
+
+To build the tools of a server written by hand, `toolOf(operation)` from `whocalls/mcp` returns the tool `createMcpServer` lists for it, with its name, title, description, input schema and hints, and `toolHints(operation)` the hints alone. Tools built from them pass the shape rules of the check.
 
 ## What the UI calls
 

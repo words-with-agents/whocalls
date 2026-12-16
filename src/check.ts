@@ -190,9 +190,10 @@ function toolShape(registry: Registry, tool: McpTool): Problem[] {
     readOnlyHint: annotations.readOnlyHint ?? false,
     destructiveHint: annotations.destructiveHint ?? true,
     idempotentHint: annotations.idempotentHint ?? false,
+    openWorldHint: annotations.openWorldHint ?? true,
   };
   const expected = toolHints(op);
-  const wrong = (Object.keys(expected) as (keyof typeof expected)[]).filter(
+  const wrong = (Object.keys(expected) as (keyof typeof actual)[]).filter(
     (hint) => actual[hint] !== expected[hint],
   );
   if (wrong.length > 0) {
@@ -202,7 +203,7 @@ function toolShape(registry: Registry, tool: McpTool): Problem[] {
       caller: "mcp",
       operation: op.name,
       entry: tool.name,
-      why: `${tool.name} says ${wrong.map((hint) => `${hint}: ${actual[hint]}`).join(", ")}, and ${op.name} is a ${op.kind}${op.idempotent ? ", idempotent" : ""} operation.`,
+      why: `${tool.name} says ${wrong.map((hint) => `${hint}: ${actual[hint]}`).join(", ")}, and ${op.name} is a ${op.kind}${op.idempotent ? ", idempotent" : ""} operation${op.openWorld === undefined ? "" : op.openWorld ? " that reaches outside the app" : " that stays inside the app"}.`,
       fix: `Serve ${wrong.map((hint) => `${hint}: ${expected[hint]}`).join(", ")}.`,
     });
   }

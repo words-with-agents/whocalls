@@ -224,8 +224,18 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
       }
     }
   }
+  /** The group words `cli.default` runs a command for, such as `flags` for `flags list`. */
+  const defaults = new Map<string, Command<App>>(
+    commands
+      .filter(({ operation }) => operation.cli?.default)
+      .map((command) => [command.words.slice(0, -1).join(" "), command]),
+  );
   const mcp = registry.options.callers.includes("mcp") ? options.mcp : undefined;
-  const names = [...commands.map(({ words }) => words.join(" ")), ...(mcp ? ["mcp"] : [])];
+  const names = [
+    ...commands.map(({ words }) => words.join(" ")),
+    ...defaults.keys(),
+    ...(mcp ? ["mcp"] : []),
+  ];
 
   /** Help for the commands under `prefix`, listing only the operations `listed` holds. */
   function rootHelp(prefix: string[], listed: ReadonlySet<string>): string {
@@ -243,8 +253,10 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
       if (
         listed.has(command.operation.name) &&
         prefix.every((word, i) => command.words[i] === word)
-      )
-        add(command.words, command.operation.summary);
+      ) {
+        const { summary } = command.operation;
+        add(command.words, command.operation.cli?.default ? `${summary} (default)` : summary);
+      }
     }
     if (mcp && prefix.length === 0) add(["mcp"], "Serves the operations over MCP on stdio.");
     for (const [group, rows] of groups) lines.push("", `${group}:`, ...helpLine(rows));
@@ -277,14 +289,19 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
       return [left, notes.filter(Boolean).join(" ")];
     });
     const approval = operation.approval === undefined ? "" : " A person must approve it.";
+    const long = operation.longRunning ? " It can take minutes." : "";
+    const group = operation.cli?.default ? [command.words.slice(0, -1)] : [];
     return [
       `${tool} ${command.words.join(" ")}: ${operation.summary}`,
       "",
-      `Usage: ${[tool, ...command.words, ...usage, "[flags]"].join(" ")}`,
+      ...[command.words, ...group].map(
+        (words, i) =>
+          `${i === 0 ? "Usage:" : "      "} ${[tool, ...words, ...usage, "[flags]"].join(" ")}`,
+      ),
       "",
       operation.description,
       "",
-      `Kind: ${operation.kind}.${approval}`,
+      `Kind: ${operation.kind}.${approval}${long}`,
       ...(rows.length ? ["", "Input flags:", ...helpLine(rows)] : []),
       "",
       "Flags:",
@@ -298,7 +315,8 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
     io: Partial<Io>,
     words: string[],
   ): Promise<number> {
-    const command = commands.find((candidate) => candidate.words.join(" ") === words.join(" "));
+    const exact = commands.find((candidate) => candidate.words.join(" ") === words.join(" "));
+    const command = exact ?? defaults.get(words.join(" "));
     const flagOptions: ParseArgsOptionsConfig = Object.fromEntries(
       (command?.flags ?? []).map((spec) => [
         spec.flag,
@@ -338,9 +356,10 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
       out.write(version);
       return out.end();
     }
+    // `mytool flags --help` lists the group; the default command's own help is `flags list --help`.
     if (values.help === true || !command) {
-      if (command) {
-        out.write(commandHelp(command));
+      if (exact) {
+        out.write(commandHelp(exact));
         return out.end();
       }
       // The help lists what this person may run, as tools/list and the manifest do.
@@ -354,6 +373,14 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
     }
 
     const { operation } = command;
+    if (!exact && positionals.length > (operation.cli?.positional ?? []).length) {
+      // A word after a group is more likely a mistyped command than an argument of its default.
+      const asked = [...words, positionals[0]].join(" ");
+      throw usageError(
+        `${asked} is not a command.`,
+        `Did you mean ${closest(asked, names).join(", ")}?`,
+      );
+    }
     const source = typeof values.input === "string" ? values.input : undefined;
     const input = (await readInput(source === "-" ? "@-" : source, io)) ?? {};
     const positional = operation.cli?.positional ?? [];
@@ -435,7 +462,15 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
         }
       }
     }
-    result = await call(confirmed);
+    // A line on stderr after two seconds, so a person knows the wait is expected; text only.
+    const waiting = operation.longRunning
+      ? out.progress(`${words.join(" ")} can take minutes`)
+      : undefined;
+    try {
+      result = await call(confirmed);
+    } finally {
+      waiting?.stop();
+    }
     // Only a call that changed nothing runs again: a write that reached an approval through
     // ctx.call has done its own work, and a second call would do it twice.
     if (
@@ -454,10 +489,11 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
   function show(out: Out<Record<string, unknown>>, result: Result): number {
     out.set(result);
     if (result.ok) {
+      const operation = registry.get(result.operation);
       const text =
+        operation?.cli?.format?.(result.output) ??
         result.message ??
         (result.output === undefined ? "Done." : JSON.stringify(result.output, null, 2));
-      const operation = registry.get(result.operation);
       out.write(operation?.kind === "read" ? text : `${text}\nchanged: ${result.changed}`);
       return out.end({ summary: `${result.operation} in ${result.durationMs} ms` });
     }
@@ -480,9 +516,13 @@ export function createCli<App>(registry: Registry<App>, options: CliOptions<App>
 
   return {
     surface: () =>
-      cliSurface(
-        commands.map(({ words, operation }) => ({ command: words, operation: operation.name })),
-      ),
+      cliSurface([
+        ...commands.map(({ words, operation }) => ({ command: words, operation: operation.name })),
+        ...[...defaults].map(([group, { operation }]) => ({
+          command: group.split(" "),
+          operation: operation.name,
+        })),
+      ]),
 
     async run(argv) {
       const io = { ...processIo(), ...options.io };

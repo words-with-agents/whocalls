@@ -30,7 +30,7 @@ This file is the contract. Code, tests and README follow it. A change to behavio
 | Subpath | File | What it holds |
 | --- | --- | --- |
 | `whocalls` | `src/index.ts` | `defineOperation`, `createRegistry`, result and failure types, `HostContext`, `unchanged`, `OperationError`, `formatMatrix` |
-| `whocalls/mcp` | `src/mcp.ts` | `createMcpServer` |
+| `whocalls/mcp` | `src/mcp.ts` | `createMcpServer`, and `toolOf` and `toolHints` for a hand-written server |
 | `whocalls/http` | `src/http.ts` | `createHttpHandler` |
 | `whocalls/client` | `src/client.ts` | `createClient` |
 | `whocalls/cli` | `src/cli.ts` | `createCli` |
@@ -67,9 +67,24 @@ interface OperationDefinition<App, Input, Output, Accepts = Input> {
   idempotent?: boolean;
   /** A write that only adds and never overwrites or removes, such as posting a comment. Only on `write`. */
   additive?: true;
+  /** Stops the handler after this many milliseconds, in place of the registry's `timeoutMs`. */
   timeoutMs?: number;
-  mcp?: { tool: string; title: string } | { via: string } | { catalog: true };
-  cli?: { command?: string[]; positional?: string[] };
+  /** It can take minutes: no default timeout and no remote request limit, and MCP and the CLI tell the caller to wait. */
+  longRunning?: true;
+  /** `true` when it reaches outside the app, such as a third-party API; `false` when it stays inside. MCP `openWorldHint`. */
+  openWorld?: boolean;
+  mcp?:
+    | { tool: string; title: string; format?(output: Output): string }
+    | { via: string }
+    | { catalog: true; format?(output: Output): string };
+  cli?: {
+    command?: string[];
+    positional?: string[];
+    /** The command's group, its words without the last, runs it too: `mytool flags` for `flags list`. */
+    default?: true;
+    /** What a successful call prints, in place of the message or the output as JSON. */
+    format?(output: Output): string;
+  };
   /** Reason per caller that does not get this operation. */
   exclude?: Partial<Record<Caller, string>>;
 }
@@ -96,6 +111,8 @@ interface RegistryOptions<App> {
   };
   /** Called after every call, for usage counts and audit (whoacted). Errors here are swallowed. */
   onCall?(event: CallEvent): void | Promise<void>;
+  /** The limit for an operation without its own `timeoutMs`. A `longRunning` operation has none unless it sets its own. */
+  timeoutMs?: number;
   docs?(code: string): string | undefined;
 }
 
@@ -127,10 +144,11 @@ type OperationOutput<R, Name>;        // the handler's output
 - `mcp.tool` is not snake case or is one of the four catalog tool names, `mcp.via` names a missing operation, an operation that is not a `tool`, or one whose kind is weaker than the covered operation (`read` < `write` < `destructive`);
 - an `exclude` reason is empty, or names a caller that is neither built in (`cli`, `mcp`, `http`, `ui`) nor served, so one operation list can feed registries that serve different callers;
 - `additive` is set on a `read` or `destructive` operation;
+- `cli.default` is set on a one-word command, on two commands of one group, or on a group whose words are another operation's command;
 - an operation has `approval` and the registry has no `approval.check`;
 - an input schema lacks `~standard.validate` or `~standard.jsonSchema`.
 
-The MCP rules apply only when `callers` includes `"mcp"`, and the CLI command clash only among operations served to `"cli"`, so one operation list can feed registries that serve different callers.
+The MCP rules apply only when `callers` includes `"mcp"`, and the CLI command and default rules only among operations served to `"cli"`, so one operation list can feed registries that serve different callers.
 
 ### Calling
 
@@ -172,7 +190,7 @@ The pipeline, in order. The first failing step returns its failure.
 4. Read-only: `WHOCALLS_READ_ONLY`.
 5. `allow` of the registry, then of the operation: `WHOCALLS_NOT_ALLOWED`, with `needs`.
 6. Approval, when `approval` is `"person"` or its predicate returns true, unless `ctx.confirmedByPerson`: `approval.check({ operation, inputHash, input, ctx })`. False gives `WHOCALLS_APPROVAL_REQUIRED` with `approvalUrl` when `approval.url` exists. `inputHash` is the SHA-256, in hex, of the operation name, a line break, and the validated input as `JSON.stringify` with every object's keys sorted.
-7. Run, with `ctx.signal` joined with the timeout. A timeout gives `WHOCALLS_TIMEOUT` with the elapsed time and the limit. Any other throw gives `WHOCALLS_FAILED`, or the thrown `OperationError`'s own code, why and fix.
+7. Run, with `ctx.signal` joined with the timeout: the operation's `timeoutMs`, else the registry's, which a `longRunning` operation skips. A timeout gives `WHOCALLS_TIMEOUT` with the elapsed time and the limit. Any other throw gives `WHOCALLS_FAILED`, or the thrown `OperationError`'s own code, why and fix.
 8. Report: `report(output, input)` becomes `message`. A throwing `report` gives `WHOCALLS_FAILED` with the `changed` of a throwing handler, since the handler already ran.
 
 `registry.call` throws only when host code it runs before the handler throws: `allow` or `approval.check`. `allow` may be async, for a host whose permissions need a lookup, such as a section grant in a database, so `list` is async and every adapter awaits it: `tools/list`, the manifest and CLI help. `list` runs `allow` for the listed operations side by side, and `call` runs the same `allow`, so for one context the list and the call agree. A host that already holds the permissions loads them in its adapter's `context()` and returns a plain verdict. Authentication, and its 401, runs in the host before `fetch`.
@@ -234,10 +252,10 @@ createMcpServer(registry, {
 - Revisions: the current one, `2026-07-28`, and the two before it, `2025-11-25` and `2025-06-18`. A request whose `_meta` names `io.modelcontextprotocol/protocolVersion` is a `2026-07-28` request: it needs `_meta["io.modelcontextprotocol/clientCapabilities"]` (else `-32602`), and its methods are `server/discover`, `tools/list` and `tools/call`, each result with `resultType`. `server/discover` returns every version the server speaks as `supportedVersions`, its capabilities, the instructions, the server info under `_meta["io.modelcontextprotocol/serverInfo"]` with the registry's name and version, and `ttlMs: 0` with `cacheScope: "public"`. A `2026-07-28` `tools/list` result carries `ttlMs: 0` and `cacheScope: "private"`, since the list depends on who asks. Any other version there gets `-32022` with the supported versions. A request without it uses `initialize` (which picks the client's version when it is one of the two, else `2025-11-25`), `notifications/initialized`, `ping`, `tools/list` and `tools/call`. None of the three revisions allows batches, so a batch gets `-32600`. Unknown methods get `-32601`, malformed requests `-32600`, unparsable JSON `-32700`. A throwing `context` or `allow` fails `tools/call` with `WHOCALLS_HOST_FAILED`, as on the other adapters, and `tools/list` with `-32603`, without the error's message. `ping` exists only before `2026-07-28`, which removed it with `initialize`.
 - HTTP: `POST` only; `GET` and `DELETE` get 405, since the server offers no stream and keeps no session. A notification gets 202 with no body. An `Origin` that is neither the server's own nor in `origins` gets 403; a request without one passes. A `2026-07-28` request must repeat its version, method and, for `tools/call`, tool name in `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` (else 400 and `-32020`), and its errors use the revision's statuses: 404 for an unknown method and 400 otherwise, and 500 for an internal error, which is our choice: the specification gives `-32603` no status. An older request with an unknown `MCP-Protocol-Version` gets 400. The request's `signal` is the call's when the context gives none, since closing the stream cancels the request.
 - stdio keeps the `initialize` state of its connection, runs requests side by side, answers a broken line with `-32700` and goes on. It is the only place `mcp.ts` loads Node (`node:stream`, `node:process`), lazily and only when no streams are given.
-- `tools/list` has one tool per operation with `mcp.tool` that `registry.list` returns for the context, so list and call agree. `name` and `title` come from the definition, `description` from the operation, `inputSchema` from Standard JSON Schema (target `draft-2020-12`), `annotations` from the kind: `title`, and `readOnlyHint: true` for a read. Any other kind gets `readOnlyHint: false`, `idempotentHint: idempotent ?? false` and `destructiveHint: true`, unless it is a `write` with `additive: true`, which gets `destructiveHint: false`: the specification calls an update destructive unless it only adds, so a write that sets a value is destructive. `createMcpServer` throws an `OperationDefinitionError` for a tool or catalog operation whose input schema is not `type: "object"`. Operations declare no output schema, so tools have no `outputSchema`.
+- `tools/list` has one tool per operation with `mcp.tool` that `registry.list` returns for the context, so list and call agree. `name` and `title` come from the definition, `description` from the operation, `inputSchema` from Standard JSON Schema (target `draft-2020-12`), `annotations` from the kind: `title`, and `readOnlyHint: true` for a read, plus `openWorldHint` when the operation sets `openWorld`; MCP reads a missing one as `true`. Any other kind gets `readOnlyHint: false`, `idempotentHint: idempotent ?? false` and `destructiveHint: true`, unless it is a `write` with `additive: true`, which gets `destructiveHint: false`: the specification calls an update destructive unless it only adds, so a write that sets a value is destructive. `createMcpServer` throws an `OperationDefinitionError` for a tool or catalog operation whose input schema is not `type: "object"`. Operations declare no output schema, so tools have no `outputSchema`. A `longRunning` operation's description, in `tools/list` and `describe_operation`, ends with "It can take minutes: wait for its result instead of calling it again.", since a model that waits without an answer calls again. `toolOf(operation)` and `toolHints(operation)`, exported from `whocalls/mcp`, return the tool and the hints this server lists, so a hand-written server builds tools that pass the check.
 - When at least one listed operation is `catalog: true`, `search_operations` (query, matched against names and summaries; returns names, kinds and summaries), `describe_operation` (name; returns description and input schema) and `run_read_operation` (name and input) appear, and `run_write_operation` too when a listed catalog operation writes and the context is not read-only. `run_write_operation` is destructive unless every listed catalog write is additive. `run_read_operation` calls with `readOnly: true`, so the pipeline refuses anything that writes. The runners and `describe_operation` take only catalog operations listed for the context, and answer any other name with `WHOCALLS_NOT_IN_CATALOG`. A runner's refusal names the operation it was asked for in `Result.operation`, not the tool. The search tool's description names the groups the catalog covers.
 - A `via` or excluded operation never appears, and its name or any unknown tool name gets `-32602 Unknown tool`.
-- A call returns the `Result` as `structuredContent`, and as text the message, or the output as JSON when there is none. A failure adds `isError: true` and its text is `CODE: why`, `fix: ...` and `changed: no | unknown`, one per line. Invalid input is such a failure, so the model can correct it.
+- A call returns the `Result` as `structuredContent`, and as text `mcp.format(output)` when the tool or catalog entry has it, else the message, else the output as JSON. A failure adds `isError: true` and its text is `CODE: why`, `fix: ...` and `changed: no | unknown`, one per line. Invalid input is such a failure, so the model can correct it.
 - `WHOCALLS_APPROVAL_REQUIRED` with an `approvalUrl` uses URL mode elicitation when the client declared `elicitation.url`: in `2026-07-28` an `input_required` result with an `elicitation/create` input request under the key `approval`, and in `2025-11-25` over stdio, where the server remembers the capability, the `-32042` error. The client retries after the person approves, and `approval.check` decides. A `2026-07-28` retry that carries `inputResponses` and is still unapproved, any other client, and stateless HTTP before `2026-07-28` get the `isError` result that carries the URL.
 - With `readOnly` in the context, write tools are not listed and are refused when called.
 
@@ -293,9 +311,10 @@ createCli(registry, {
 - Flags come from the input's JSON Schema: one `--kebab-case` flag per top-level property; booleans take no value and have `--no-`; an `enum` flag takes one of its values; arrays repeat; objects and anything else take JSON. `cli.positional` names properties filled by position; one that names no input property throws in `createCli`. `--input <json | @file | ->` passes the whole input, and flags override it. A property whose flag would be a global flag, or one of readerly's (`--format`, `--max-chars`, `--full`, `--verbose`, `--quiet`, `--color`, `--non-interactive`), throws in `createCli`.
 - Global flags: `--help`, `--version`, `--json`, `--yes`, `--read-only`, `--input`. Argument parsing uses `node:util` `parseArgs`.
 - `--version` prints the registry's `version`.
-- `mytool --help` lists the commands grouped by their first segment, with summaries. It lists what `registry.list` returns for the CLI's context, with `--read-only` applied, as `tools/list` and the manifest do. `mytool flags` lists one group. `mytool flags set --help` prints the description, the kind and each flag with its schema description, type, whether it is required and its default. An unknown command or flag fails with exit code 2 and the nearest name.
-- Output goes through readerly's `createOut`: a person at a terminal reads the message and, for a write, `changed:`; an agent reads readerly's compact record. `--json`, and a pipe, print the full `Result`, and for a failure before any call `{ ok: false, failure }`. A failure prints `why` on the first line, then `fix`, and sets a non-zero exit code: 2 for usage and invalid input, 1 otherwise.
+- `mytool --help` lists the commands grouped by their first segment, with summaries. It lists what `registry.list` returns for the CLI's context, with `--read-only` applied, as `tools/list` and the manifest do. `mytool flags` lists one group, unless an operation in it sets `cli.default`: then `mytool flags` runs that operation, `mytool flags --help` lists the group with it marked `(default)`, and a word after the group that is not one of the default's positionals is an unknown command. The default's `--help` shows both usages, and `surface()` has an entry for the group too. `mytool flags set --help` prints the description, the kind and each flag with its schema description, type, whether it is required and its default. An unknown command or flag fails with exit code 2 and the nearest name.
+- Output goes through readerly's `createOut`: a person at a terminal reads `cli.format(output)`, else the message, else the output as JSON, and, for a write, `changed:`; an agent reads readerly's compact record. `--json`, and a pipe, print the full `Result`, and for a failure before any call `{ ok: false, failure }`. A failure prints `why` on the first line, then `fix`, and sets a non-zero exit code: 2 for usage and invalid input, 1 otherwise.
 - The CLI asks a person for a destructive operation whose input is valid and that is not a dry run (`readOnlyWhen` true); invalid input shows its issues with exit code 2 and asks nothing. It also asks for an operation the registry answers with `WHOCALLS_APPROVAL_REQUIRED` and `changed: "no"`: it calls, and on that failure asks and calls again with `confirmedByPerson`. A failure with `changed: "unknown"` came from a nested `ctx.call` after the outer handler did its work, so the CLI shows it and does not call again. It asks through `out.confirm` when a person is at a terminal, and the answer, or `--yes`, sets `confirmedByPerson`. Without a terminal, `--yes` sets it unless readerly detects an agent, so a script a person wrote can approve and an agent cannot. Otherwise nothing runs and the failure is `WHOCALLS_APPROVAL_REQUIRED` with a `fix` that says how to run it. Read-only mode never asks.
+- A `longRunning` operation's help says "It can take minutes.", and in text output a progress line on stderr says so once the call passes two seconds.
 - `mytool mcp` serves the registry over stdio when the registry serves `"mcp"` and `createCli` got `mcp`. It is not in `surface()`: it reaches no operation.
 
 ## Check
@@ -329,7 +348,7 @@ Problems, each with a `code`, the operation or entry it names and a `fix`:
 - `UNKNOWN_OPERATION`: an entry names an operation the registry does not have.
 - `NO_SURFACE`: the registry serves a caller and the check received no surface for it.
 - `MULTI_OPERATION_ACTION` (warning): a UI action reaches several write or destructive operations, which suggests a missing job. Reads beside one write are a page showing what it changes.
-- MCP shape: `MCP_HINT_MISMATCH` for hints that disagree with the mapping under MCP (the kind, `idempotent` and `additive`), read with the specification's defaults (`destructiveHint` true and `idempotentHint` false when absent); `MCP_UNDESCRIBED_PROPERTY` (warning) for a top-level input property without a description; `MCP_TOO_MANY_TOOLS` (warning) past 30 tools. `options.mcpToolList` takes a function such as is-mcp-ok's `checkMcpToolList` and adds its error and warn findings with their own codes; info findings are dropped.
+- MCP shape: `MCP_HINT_MISMATCH` for hints that disagree with the mapping under MCP (the kind, `idempotent`, `additive` and `openWorld`), read with the specification's defaults (`destructiveHint` true, `idempotentHint` false and `openWorldHint` true when absent); `MCP_UNDESCRIBED_PROPERTY` (warning) for a top-level input property without a description; `MCP_TOO_MANY_TOOLS` (warning) past 30 tools. `options.mcpToolList` takes a function such as is-mcp-ok's `checkMcpToolList` and adds its error and warn findings with their own codes; info findings are dropped.
 
 `checkBoundary(registry, adapters, { denied, operations? })` calls each write and destructive operation through each given adapter in memory with the `denied` context and with no approval grant, and reports any call whose handler ran as `HANDLER_RAN`. An adapter is `{ name, call(operation, input, ctx) => Promise<Result> }`, where `ctx` lacks `caller` because the adapter sets it. `operations` maps an operation name to a valid input, so the call gets past validation to `allow`; others get `{}`, and a call that still fails validation is `NOT_REACHED` (warning). For the duration it swaps each handler for a probe that records and throws, and `approval.check` for one that refuses, then restores both, so nothing is written.
 

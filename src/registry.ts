@@ -47,6 +47,8 @@ export interface RegistryOptions<App = unknown> {
   };
   /** Called after every call, for usage counts and audit (whoacted). Errors here are swallowed. */
   onCall?(event: CallEvent): void | Promise<void>;
+  /** The limit for an operation without its own `timeoutMs`. A `longRunning` operation has none unless it sets its own. */
+  timeoutMs?: number;
   docs?(code: string): string | undefined;
 }
 
@@ -224,15 +226,16 @@ export function createRegistry<const Ops extends readonly Operation[]>(
       },
     };
 
+    const limit = op.timeoutMs ?? (op.longRunning ? undefined : options.timeoutMs);
     let raw: unknown;
     try {
-      raw = await withTimeout((async () => op.run(value, runCtx))(), op.timeoutMs, timeout);
+      raw = await withTimeout((async () => op.run(value, runCtx))(), limit, timeout);
     } catch (error) {
       const changed = writesNothing ? "no" : "unknown";
       if (error instanceof TimedOut) {
         return fail(changed, {
           code: "WHOCALLS_TIMEOUT",
-          why: `${name} did not finish within its ${op.timeoutMs} ms limit and was stopped after ${elapsed()} ms.`,
+          why: `${name} did not finish within its ${limit} ms limit and was stopped after ${elapsed()} ms.`,
           fix:
             changed === "unknown"
               ? "Check what it changed before calling again."
@@ -378,6 +381,8 @@ function assertDefinitions(
   const names = new Map<string, Operation<never>>();
   const tools = new Map<string, string>();
   const commands = new Map<string, string>();
+  /** Group words to the operation `cli.default` runs for them. */
+  const defaults = new Map<string, string>();
 
   for (const op of operations) {
     const fail = (message: string): never => {
@@ -437,6 +442,25 @@ function assertDefinitions(
       const owner = commands.get(command);
       if (owner) fail(`the CLI command "${command}" is already the command of ${owner}.`);
       commands.set(command, op.name);
+      if (op.cli?.default) {
+        const words = commandOf(op);
+        if (words.length < 2) {
+          fail(`cli.default needs a command of two or more words; "${command}" has no group.`);
+        }
+        const group = words.slice(0, -1).join(" ");
+        const other = defaults.get(group);
+        if (other) fail(`cli.default: ${other} is already the default of "${group}".`);
+        defaults.set(group, op.name);
+      }
+    }
+  }
+  for (const [group, op] of defaults) {
+    const owner = commands.get(group);
+    if (owner) {
+      throw new OperationDefinitionError(
+        op,
+        `cli.default makes "${group}" run it, and "${group}" is already the command of ${owner}.`,
+      );
     }
   }
 

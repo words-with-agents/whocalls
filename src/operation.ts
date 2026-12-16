@@ -57,7 +57,27 @@ export type Result<Output = unknown> =
 /** What `allow` answers: `true`, or what the caller lacks. */
 export type Verdict = true | { needs: string };
 
-export type McpEntry = { tool: string; title: string } | { via: string } | { catalog: true };
+// `format` is a method, so its parameter stays bivariant, as `run`'s does below.
+export type McpEntry<Output = unknown> =
+  | {
+      tool: string;
+      title: string;
+      /** The tool result's text for a successful call, in place of the message or the output as JSON. */
+      format?(output: Output): string;
+    }
+  | { via: string }
+  | { catalog: true; format?(output: Output): string };
+
+export interface CliEntry<Output = unknown> {
+  /** The command words. Defaults to the name's segments: `app-env.set` is `app-env set`. */
+  command?: string[];
+  /** Input properties taken in order from the words after the command. */
+  positional?: string[];
+  /** The command's group, its words without the last, runs it too: `mytool flags` for `flags list`. One per group. */
+  default?: true;
+  /** What a successful call prints, in place of the message or the output as JSON. `--json` still prints the `Result`. */
+  format?(output: Output): string;
+}
 
 // A method signature keeps the parameter bivariant, so an operation with a typed input still
 // fits `Operation<App>` in a registry's list.
@@ -84,9 +104,17 @@ export interface OperationDefinition<App, Input, Output, Accepts = Input> {
   idempotent?: boolean;
   /** A write that only adds, such as a new note, and never overwrites or deletes. MCP serves it with `destructiveHint: false`. Only on `write`. */
   additive?: true;
+  /** Stops the handler after this many milliseconds, in place of the registry's `timeoutMs`. */
   timeoutMs?: number;
-  mcp?: McpEntry;
-  cli?: { command?: string[]; positional?: string[] };
+  /**
+   * It can take minutes. The registry's default `timeoutMs` and a remote registry's request limit
+   * do not apply, and MCP and the CLI tell the caller to wait for it.
+   */
+  longRunning?: true;
+  /** `true` when it reaches outside the app, such as a third-party API; `false` when it stays inside. MCP serves it as `openWorldHint`. */
+  openWorld?: boolean;
+  mcp?: McpEntry<Output>;
+  cli?: CliEntry<Output>;
   /** Reason per caller that does not get this operation. */
   exclude?: Partial<Record<Caller, string>>;
 }

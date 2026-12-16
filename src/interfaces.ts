@@ -19,15 +19,18 @@ export interface McpToolAnnotations {
 
 /** The hints a tool for `op` serves: what the MCP server sends and what the check expects. */
 export function toolHints(
-  op: Pick<Operation, "kind" | "idempotent" | "additive">,
-): Pick<McpToolAnnotations, "readOnlyHint" | "destructiveHint" | "idempotentHint"> {
+  op: Pick<Operation, "kind" | "idempotent" | "additive" | "openWorld">,
+): Omit<McpToolAnnotations, "title"> {
+  // Left out when unset, which MCP reads as true: a tool may reach outside.
+  const world = op.openWorld === undefined ? {} : { openWorldHint: op.openWorld };
   // The specification gives destructive and idempotent hints meaning only when readOnlyHint is false.
-  if (op.kind === "read") return { readOnlyHint: true };
+  if (op.kind === "read") return { readOnlyHint: true, ...world };
   return {
     readOnlyHint: false,
     // MCP calls an update destructive unless it only adds, so a write that sets a value is one.
     destructiveHint: !(op.kind === "write" && op.additive === true),
     idempotentHint: op.idempotent ?? false,
+    ...world,
   };
 }
 

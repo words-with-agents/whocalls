@@ -21,6 +21,7 @@ import {
 import type { Registry } from "./registry.ts";
 
 export type { McpTool, McpToolAnnotations } from "./interfaces.ts";
+export { toolHints } from "./interfaces.ts";
 
 export interface McpServerOptions<App> {
   instructions?: string;
@@ -95,13 +96,13 @@ export function createMcpServer<App>(
   registry: Registry<App>,
   options: McpServerOptions<App>,
 ): McpServer {
-  /** Tool name to operation name. */
-  const tools = new Map<string, string>();
+  /** Tool name to operation. */
+  const tools = new Map<string, Operation<App>>();
   for (const op of registry.operations) {
     if (!op.mcp || "via" in op.mcp) continue;
     // Converted once here too, so an input that is not an object fails at startup, not at tools/list.
     inputSchemaOf(op);
-    if ("tool" in op.mcp) tools.set(op.mcp.tool, op.name);
+    if ("tool" in op.mcp) tools.set(op.mcp.tool, op);
   }
   const catalog = registry.operations.filter((op) => op.mcp && "catalog" in op.mcp);
   const catalogTools = new Set<string>(
@@ -125,18 +126,7 @@ export function createMcpServer<App>(
 
   /** The tools for `listed`, the operations `registry.list` returns, or all of them for the surface. */
   function toolsOf(listed: readonly Operation<App>[], readOnly: boolean): McpTool[] {
-    const list: McpTool[] = [];
-    for (const op of listed) {
-      if (!op.mcp || !("tool" in op.mcp)) continue;
-      const { tool, title } = op.mcp;
-      list.push({
-        name: tool,
-        title,
-        description: op.description,
-        inputSchema: inputSchemaOf(op),
-        annotations: { title, ...toolHints(op) },
-      });
-    }
+    const list = listed.flatMap((op) => toolOf(op) ?? []);
     const listedCatalog = listed.filter((op) => op.mcp && "catalog" in op.mcp);
     if (listedCatalog.length > 0) list.push(...catalogToolList(listedCatalog, readOnly));
     return list;
@@ -233,7 +223,7 @@ export function createMcpServer<App>(
     if (!op && !catalogTools.has(name)) {
       return { error: { code: INVALID_PARAMS, message: `Unknown tool: ${name}` } };
     }
-    const target = op ?? (typeof args.name === "string" ? args.name : "");
+    const target = op?.name ?? (typeof args.name === "string" ? args.name : "");
     // A throwing context or allow fails the call like any other failure, as on HTTP and the CLI.
     const outcome = await hostStep(target, async () =>
       runTool(name, op, args, await contextOf(request), approval),
@@ -243,12 +233,12 @@ export function createMcpServer<App>(
 
   async function runTool(
     name: string,
-    op: string | undefined,
+    op: Operation<App> | undefined,
     args: Record<string, unknown>,
     ctx: CallContext<App>,
     approval: ApprovalChannel,
   ): Promise<Outcome> {
-    if (op) return answer(await registry.call(op, args, ctx), approval);
+    if (op) return answer(await registry.call(op.name, args, ctx), approval, op);
 
     if (name === CATALOG_TOOLS.search) {
       const query = args.query ?? "";
@@ -268,15 +258,21 @@ export function createMcpServer<App>(
     const found = (await listedCatalog(ctx)).find((candidate) => candidate.name === target);
     if (name === CATALOG_TOOLS.describe) {
       if (!found) return answer(notInCatalog(target), approval);
-      const { kind, summary, description } = found;
-      return data({ name: target, kind, summary, description, inputSchema: inputSchemaOf(found) });
+      const { kind, summary } = found;
+      return data({
+        name: target,
+        kind,
+        summary,
+        description: descriptionOf(found),
+        inputSchema: inputSchemaOf(found),
+      });
     }
 
     const input = args.input ?? {};
     if (!isRecord(input)) return invalidArgument(name, target, "input", "an object");
     if (!found) return answer(notInCatalog(target), approval);
     const readOnly = name === CATALOG_TOOLS.runRead || ctx.readOnly;
-    return answer(await registry.call(target, input, { ...ctx, readOnly }), approval);
+    return answer(await registry.call(target, input, { ...ctx, readOnly }), approval, found);
   }
 
   async function listedCatalog(ctx: CallContext<App>): Promise<Operation<App>[]> {
@@ -501,8 +497,34 @@ export function createMcpServer<App>(
   };
 }
 
-/** The tool result for a pipeline result: the message or output as text, the `Result` as structured content. */
-function answer(result: Result, approval: ApprovalChannel): Outcome {
+/**
+ * The tool `createMcpServer` lists for `op`, or `undefined` when it has no tool of its own. A
+ * hand-written server that serves it passes the check's shape rules.
+ */
+export function toolOf(op: Operation<never>): McpTool | undefined {
+  if (!op.mcp || !("tool" in op.mcp)) return undefined;
+  const { tool, title } = op.mcp;
+  return {
+    name: tool,
+    title,
+    description: descriptionOf(op),
+    inputSchema: inputSchemaOf(op),
+    annotations: { title, ...toolHints(op) },
+  };
+}
+
+// A model that sees no answer for a while calls again, and a second run of a long job costs twice.
+function descriptionOf(op: Operation<never>): string {
+  return op.longRunning
+    ? `${op.description} It can take minutes: wait for its result instead of calling it again.`
+    : op.description;
+}
+
+/**
+ * The tool result for a pipeline result: the text from `mcp.format`, the message or the output,
+ * and the `Result` as structured content.
+ */
+function answer(result: Result, approval: ApprovalChannel, op?: Operation<never>): Outcome {
   if (!result.ok) {
     const url = result.failure.approvalUrl;
     if (result.failure.code === "WHOCALLS_APPROVAL_REQUIRED" && url && approval !== "result") {
@@ -536,8 +558,9 @@ function answer(result: Result, approval: ApprovalChannel): Outcome {
           };
     }
   }
+  const format = op?.mcp && "format" in op.mcp ? op.mcp.format : undefined;
   const text = result.ok
-    ? (result.message ?? JSON.stringify(result.output ?? null))
+    ? (format?.(result.output) ?? result.message ?? JSON.stringify(result.output ?? null))
     : failureText(result);
   return {
     result: {

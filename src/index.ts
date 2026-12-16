@@ -7,6 +7,7 @@ export {
   type Caller,
   type Failure,
   type Kind,
+  type CliEntry,
   type McpEntry,
   type Operation,
   type OperationDefinition,
