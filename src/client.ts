@@ -1,3 +1,4 @@
+import { CALLER_HEADER } from "./adapter.ts";
 import type { Result } from "./operation.ts";
 import type { OperationInput, OperationName, OperationOutput } from "./registry.ts";
 
@@ -7,8 +8,11 @@ export interface ClientOptions {
   /** Send the `whocalls-caller: ui` header, so calls count as the `ui` caller. Defaults to `http`. */
   caller?: "ui" | "http";
   fetch?: typeof globalThis.fetch;
-  headers?: Headers | Record<string, string>;
+  /** Sent on every call. A function runs before each call, for tokens that rotate. */
+  headers?: ClientHeaders | (() => ClientHeaders | Promise<ClientHeaders>);
 }
+
+type ClientHeaders = Headers | Record<string, string>;
 
 type Call<R, Name extends OperationName<R>> = (
   input: OperationInput<R, Name>,
@@ -45,9 +49,11 @@ export function createClient<R>(options: ClientOptions): Client<R> {
   const base = options.baseUrl.replace(/\/$/, "");
 
   async function call(name: string, input: unknown): Promise<Result> {
-    const headers = new Headers(options.headers);
+    const headers = new Headers(
+      typeof options.headers === "function" ? await options.headers() : options.headers,
+    );
     headers.set("content-type", "application/json");
-    if (options.caller === "ui") headers.set("whocalls-caller", "ui");
+    if (options.caller === "ui") headers.set(CALLER_HEADER, "ui");
     const response = await (options.fetch ?? globalThis.fetch)(`${base}/${name}`, {
       method: "POST",
       headers,
@@ -57,19 +63,17 @@ export function createClient<R>(options: ClientOptions): Client<R> {
     return (await response.json()) as Result;
   }
 
+  // `then` stays undefined, or `await` would take the client for a promise and never settle.
+  const step = (segments: string[], key: string | symbol): unknown =>
+    typeof key === "string" && key !== "then" ? branch([...segments, key]) : undefined;
   const branch = (segments: string[]): unknown =>
     new Proxy(() => {}, {
-      get: (_target, key) => (typeof key === "string" ? branch([...segments, key]) : undefined),
+      get: (_target, key) => step(segments, key),
       apply: (_target, _this, [input]) => call(segments.join("."), input),
     });
 
   return new Proxy(
     {},
-    {
-      get: (_target, key) => {
-        if (key === "call") return call;
-        return typeof key === "string" ? branch([key]) : undefined;
-      },
-    },
+    { get: (_target, key) => (key === "call" ? call : step([], key)) },
   ) as Client<R>;
 }

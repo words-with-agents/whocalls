@@ -22,7 +22,7 @@ const viaHandler: typeof fetch = (input, init) => {
     init,
   );
   seen.push(request.clone());
-  return handler(request);
+  return handler.fetch(request);
 };
 
 const client = createClient<typeof registry>({ baseUrl: "/operations", fetch: viaHandler });
@@ -93,6 +93,33 @@ describe("createClient", () => {
     } finally {
       globalThis.fetch = original;
     }
+  });
+});
+
+describe("createClient as a value", () => {
+  it("is not a thenable, so an async function can return it", async () => {
+    const returned = await (async () => client)();
+    expect(returned).toBe(client);
+    expect(Reflect.get(client.flags, "then")).toBeUndefined();
+  });
+
+  it("takes headers from a function, sync or async, on every call", async () => {
+    let calls = 0;
+    const withToken = createClient<typeof registry>({
+      baseUrl: "/operations",
+      fetch: viaHandler,
+      headers: async () => ({ authorization: `Bearer ${++calls}` }),
+    });
+    await withToken.flags.find({});
+    await withToken.flags.find({});
+    expect(seen.at(-1)?.headers.get("authorization")).toBe("Bearer 2");
+    const sync = createClient<typeof registry>({
+      baseUrl: "/operations",
+      fetch: viaHandler,
+      headers: () => new Headers({ "x-team": "flags" }),
+    });
+    await sync.flags.find({});
+    expect(seen.at(-1)?.headers.get("x-team")).toBe("flags");
   });
 });
 
