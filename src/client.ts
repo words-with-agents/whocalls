@@ -1,1 +1,75 @@
-export {};
+import type { Result } from "./operation.ts";
+import type { OperationInput, OperationName, OperationOutput } from "./registry.ts";
+
+export interface ClientOptions {
+  /** The handler's base URL, such as `/operations` or `https://flags.example/operations`. */
+  baseUrl: string;
+  /** Send the `whocalls-caller: ui` header, so calls count as the `ui` caller. Defaults to `http`. */
+  caller?: "ui" | "http";
+  fetch?: typeof globalThis.fetch;
+  headers?: Headers | Record<string, string>;
+}
+
+type Call<R, Name extends OperationName<R>> = (
+  input: OperationInput<R, Name>,
+) => Promise<Result<OperationOutput<R, Name>>>;
+
+// `flags.set` becomes `{ flags: { set: Call } }`; the union of names becomes an intersection of trees.
+type Tree<
+  R,
+  Rest extends string,
+  Full extends OperationName<R>,
+> = Rest extends `${infer Head}.${infer Tail}`
+  ? { [K in Head]: Tree<R, Tail, Full> }
+  : { [K in Rest]: Call<R, Full> };
+type Intersect<U> = (U extends unknown ? (union: U) => void : never) extends (all: infer I) => void
+  ? I
+  : never;
+
+/** `client.flags.set(input)` for each operation of the registry type, and `client.call(name, input)`. */
+export type Client<R> = Intersect<
+  OperationName<R> extends infer Name extends OperationName<R>
+    ? Name extends string
+      ? Tree<R, Name, Name>
+      : never
+    : never
+> & {
+  call<Name extends OperationName<R>>(
+    name: Name,
+    input: OperationInput<R, Name>,
+  ): Promise<Result<OperationOutput<R, Name>>>;
+};
+
+/** Pass `typeof registry` as a type argument: the UI imports the type and ships none of the server code. */
+export function createClient<R>(options: ClientOptions): Client<R> {
+  const base = options.baseUrl.replace(/\/$/, "");
+
+  async function call(name: string, input: unknown): Promise<Result> {
+    const headers = new Headers(options.headers);
+    headers.set("content-type", "application/json");
+    if (options.caller === "ui") headers.set("whocalls-caller", "ui");
+    const response = await (options.fetch ?? globalThis.fetch)(`${base}/${name}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(input),
+    });
+    // The handler answers every status with a Result.
+    return (await response.json()) as Result;
+  }
+
+  const branch = (segments: string[]): unknown =>
+    new Proxy(() => {}, {
+      get: (_target, key) => (typeof key === "string" ? branch([...segments, key]) : undefined),
+      apply: (_target, _this, [input]) => call(segments.join("."), input),
+    });
+
+  return new Proxy(
+    {},
+    {
+      get: (_target, key) => {
+        if (key === "call") return call;
+        return typeof key === "string" ? branch([key]) : undefined;
+      },
+    },
+  ) as Client<R>;
+}

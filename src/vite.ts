@@ -1,1 +1,82 @@
-export {};
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import type { ClientScan } from "./interfaces.ts";
+
+const EXTENSIONS = /\.(?:[cm]?[jt]sx?|vue|svelte)$/;
+const SKIPPED = /(?:^|\/)(?:node_modules|dist|\.git)\//;
+
+export interface ScanOptions {
+  /** The project root. File names in the result are relative to it. */
+  root: string;
+  /** Directories under `root` to read, recursively. Defaults to `["src"]`. */
+  include?: string[];
+  /** Identifiers the typed client is held in. Defaults to `["client"]`. */
+  client?: string[];
+}
+
+/**
+ * Finds the operations each source file calls through the typed client, as text: no parser.
+ * It reads `client.flags.set(…)` and `client.call("flags.set", …)` in .ts, .tsx, .js, .vue and
+ * .svelte files. It does not see a name built at run time, a client passed under another
+ * identifier, or a hand-written `fetch`, and it counts calls inside comments.
+ */
+export function scanClientCalls(options: ScanOptions): ClientScan {
+  const root = resolve(options.root);
+  const clients = (options.client ?? ["client"]).map((id) => id.replace(/[$]/g, "\\$&"));
+  const ids = `(?<![\\w$.])(?:${clients.join("|")})`;
+  const chain = new RegExp(`${ids}((?:\\s*\\??\\.\\s*[a-z][a-z0-9]*){2,})\\s*\\(`, "g");
+  const byName = new RegExp(
+    `${ids}\\s*\\??\\.\\s*call\\s*\\(\\s*(["'\`])([a-z][a-z0-9]*(?:\\.[a-z][a-z0-9]*)+)\\1`,
+    "g",
+  );
+
+  const scan: ClientScan = {};
+  for (const dir of options.include ?? ["src"]) {
+    for (const entry of readdirSync(join(root, dir), { recursive: true, encoding: "utf8" })) {
+      const file = relative(root, join(root, dir, entry))
+        .split("\\")
+        .join("/");
+      if (!EXTENSIONS.test(file) || SKIPPED.test(`/${file}`)) continue;
+      const source = readFileSync(join(root, file), "utf8");
+      const calls = new Set<string>();
+      for (const match of source.matchAll(chain)) {
+        calls.add(match[1]!.replace(/[\s?]/g, "").slice(1));
+      }
+      for (const match of source.matchAll(byName)) calls.add(match[2]!);
+      if (calls.size > 0) scan[file] = [...calls].sort();
+    }
+  }
+  return scan;
+}
+
+export interface WhocallsUiOptions extends Omit<ScanOptions, "root"> {
+  /** Defaults to the Vite project root. */
+  root?: string;
+  /** Where the scan is written, relative to the root. Defaults to `.whocalls/ui.json`. */
+  output?: string;
+}
+
+/** The part of a Vite plugin this one uses, so `vite` is not a dependency. */
+export interface WhocallsUiPlugin {
+  name: string;
+  apply: "build";
+  configResolved(config: { root: string }): void;
+  buildStart(): void;
+}
+
+/** Scans the project at the start of each build and writes the `ClientScan` as JSON, for `uiSurface` in a test. */
+export function whocallsUi(options: WhocallsUiOptions = {}): WhocallsUiPlugin {
+  let root = options.root ?? process.cwd();
+  return {
+    name: "whocalls-ui",
+    apply: "build",
+    configResolved(config) {
+      root = options.root ?? config.root;
+    },
+    buildStart() {
+      const target = resolve(root, options.output ?? ".whocalls/ui.json");
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, `${JSON.stringify(scanClientCalls({ ...options, root }), null, 2)}\n`);
+    },
+  };
+}

@@ -4,6 +4,8 @@
   // entries are listed here, next to the tests. A `!` marks what `knip --production` uses.
   "entry": ["src/{index,mcp,http,client,cli,check,vite,bin}.ts!", "test/**/*.test.ts"],
   "project": ["src/**/*.ts!", "test/**/*.ts"],
+  // The UI fixtures are read as text by the scan tests, never imported.
+  "ignore": ["test/fixtures/**"],
   // src/cli.ts is a stub until the CLI lands; it is readerly's only user.
   "ignoreDependencies": ["readerly"],
 }

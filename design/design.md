@@ -221,23 +221,26 @@ createMcpServer(registry, {
 ```ts
 createHttpHandler(registry, {
   base?: string, // default "/operations"
-  context(request: Request): Omit<CallContext<App>, "caller"> | Promise<...>,
-  caller?: (request: Request) => Caller, // default "http"; a UI sends `whocalls-caller: ui`
-  maxBytes?: number,
-}): (request: Request) => Promise<Response>;
+  /** The host's context for this request. It cannot set `confirmedByPerson`. */
+  context(request: Request): Omit<CallContext<App>, "caller" | "confirmedByPerson"> | Promise<...>,
+  maxBytes?: number, // request body limit, default 1 MiB
+}): ((request: Request) => Promise<Response>) & { routes(): SurfaceEntry[] };
 ```
 
-- `POST <base>/<name>` with the input as a JSON body returns the `Result` as JSON. Status: 200 ok, 400 invalid input, 403 not allowed or read-only, 404 unknown or excluded, 409 approval required, 504 timeout, 500 failed.
-- `GET <base>` returns the manifest: each operation the caller may use, with kind, summary, description and input schema.
-- The handler honours `whocalls-caller: ui` only when the registry serves `"ui"`.
+- `POST <base>/<name>` with the input as a JSON body runs `registry.call` and returns the `Result` as JSON, always, including for failures the adapter itself makes. The adapter checks no permission and never sets `confirmedByPerson`: approval comes from the registry's `approval.check`, never from the input or the request.
+- Status by failure code: 200 ok, 400 `WHOCALLS_INVALID_INPUT`, 403 `WHOCALLS_NOT_ALLOWED` and `WHOCALLS_READ_ONLY`, 404 `WHOCALLS_UNKNOWN_OPERATION` and `WHOCALLS_EXCLUDED`, 409 `WHOCALLS_APPROVAL_REQUIRED`, 504 `WHOCALLS_TIMEOUT`, 500 every other failure, including a handler's own code.
+- The adapter's own failures use the same `Result` shape: 400 `WHOCALLS_INVALID_JSON` for a body that is not JSON, 413 `WHOCALLS_BODY_TOO_LARGE`, 405 `WHOCALLS_METHOD_NOT_ALLOWED` with an `Allow` header (`POST` on an operation route, `GET` on the base), 404 `WHOCALLS_UNKNOWN_ROUTE` for a path outside `<base>`.
+- `GET <base>` returns the `HttpManifest`: `registry.list(ctx)` for the request's context, so the manifest and `POST` agree on what the caller may use. Each entry has kind, summary, description and the input's JSON Schema (`draft-2020-12`).
+- The caller is `http`, or `ui` when the request has `whocalls-caller: ui` and the registry serves `"ui"`. Any other value is `http`. There is no option to choose the caller from the request.
+- `routes()` is the static surface for `checkInterfaces`: one entry per operation not excluded for `http`, ignoring `allow` and read-only mode, which depend on who asks.
 
 ```ts
-const client = createClient<typeof registry>({ url, caller?: "ui" | "http", fetch?, headers? });
+const client = createClient<typeof registry>({ baseUrl, caller?: "ui" | "http", fetch?, headers? });
 await client.flags.set({ environment: "production", flag: "checkout", state: "off" }); // Result<Output>
 await client.call("flags.set", input);
 ```
 
-The client is a `Proxy`: property access builds the dotted name. Types come from the registry type only, so a UI imports the registry as a type and ships none of its code.
+The client is a `Proxy`: property access builds the dotted name and a call posts to `<baseUrl>/<name>`. `caller: "ui"` sends `whocalls-caller: ui`. `fetch` defaults to the global one and `headers` are sent on every call. It returns the server's `Result` for every status and throws only when `fetch` does or the body is not JSON. Types come from the registry type only (`OperationName`, `OperationInput`, `OperationOutput`), so a UI imports the registry as a type and ships none of its code. `call` is reserved: an operation whose first segment is `call` is reachable only through `client.call(name, input)`.
 
 ## CLI
 
@@ -297,6 +300,18 @@ Problems, each with a `code`, the operation or entry it names and a `fix`:
 
 ## Vite
 
-`scanClientCalls(files, { client?: string[] })` reads source text and returns, per file, the operations called through the typed client: `client.flags.set(` and `client.call("flags.set"`. The default client identifiers are `client` and `whocalls`. It is a text scan: it does not see a hand-written `fetch` or a name built at run time.
+```ts
+scanClientCalls({ root, include?: string[], client?: string[] }): ClientScan
+whocallsUi({ root?, include?, client?, output? }): VitePlugin
+```
 
-`whocallsUi({ include, client?, output? })` is a Vite plugin that runs the scan over the modules of a build and writes the result as JSON, for `uiSurface` in the test.
+`scanClientCalls` reads source text, no parser. `include` lists directories under `root`, read recursively (default `["src"]`); it takes `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.vue` and `.svelte` files and skips `node_modules`, `dist` and `.git`. `client` is the identifiers the typed client is held in (default `["client"]`). The result maps each file, relative to `root`, to the sorted operation names it calls. A file with no call is left out.
+
+It recognises two patterns on a client identifier that is not itself a property of something else (`this.client` is fine, `myclient` is not):
+
+- a member chain of at least two lowercase segments followed by a call, across line breaks and with `?.`: `client.flags.set(…)` is `flags.set`;
+- `client.call("flags.set", …)` with a quoted literal name.
+
+It does not see a name built at run time, a client passed around under another identifier, a hand-written `fetch`, or an operation reached through a helper in another file. It counts calls inside comments and cannot tell actions in one file apart. Anything it reads that is not an operation, such as `client.value.toString()`, shows up as `UNKNOWN_OPERATION` in the check, which is the cue to rename the client or the object.
+
+`whocallsUi` is a Vite plugin typed structurally, so `vite` is not a dependency. In a build (`apply: "build"`) it runs the scan at `buildStart` with the project root and writes the `ClientScan` as JSON to `output` (default `.whocalls/ui.json`), for `uiSurface` in the test.
