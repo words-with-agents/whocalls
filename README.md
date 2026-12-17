@@ -60,11 +60,11 @@ Run only the local flags.find example in https://github.com/words-with-agents/wh
 
 ## Define the flag operations
 
-Call `defineOperation<App>()` for a typed builder. Each operation needs a `name`, `kind` (`read`, `write` or `destructive`), `description`, `input` schema and `run` (plus `report` for writes). Operation names require at least two dotted lowercase segments starting with letters, allowing single internal hyphens.
+Call `defineOperation<App>()` for a typed builder. Each operation needs a `name`, `kind` (`read`, `write` or `destructive`), `description`, `input` schema and `run` (plus `report` for non-reads). Operation names require at least two dotted lowercase segments starting with letters, allowing single internal hyphens.
 
 Calling `createRegistry(operations, options)` validates definitions and MCP declarations at construction. Uncovered operations and missing surfaces for `callers` surface in `checkInterfaces`. Every supplied server adapter dispatches through `registry.call`, and your host passes session data via `context`.
 
-In `src/registry.ts`, `flags.find` filters keys by substring (`query` defaults to `""`). Production `flags.set` requires approval, returns `FLAG_NOT_FOUND` (status `404`, `changed: "no"`) when missing, and reports unchanged repeats. Destructive `cache.clear` is excluded from MCP and UI. Non-reads require a signed-in user, and grant keys combine operation, input hash and actor ID or `person`.
+In `src/registry.ts`, `flags.find` filters keys by substring (`query` defaults to `""`). `flags.set` requires approval in production. It returns `FLAG_NOT_FOUND` (status `404`, `changed: "no"`) when missing, and reports unchanged repeats. Destructive `cache.clear` is excluded from MCP and UI. Non-reads require a signed-in user, and grant keys combine operation, input hash and actor ID or `person`.
 
 ### `src/registry.ts`
 
@@ -321,7 +321,7 @@ export const cli = createCli(registry, {
 });
 ```
 
-Put an executable named `acme` on `PATH` and run it through a plain pipe to see the disabled production `dark-mode` flag:
+Save `acme` beside `src/`. On Node `22.12`–`22.17`, first export `NODE_OPTIONS=--experimental-strip-types`. Node `22.18+` in the 22 line and Node 24 strip types by default. In a POSIX shell, make `acme` executable and pipe the result to see the disabled production `dark-mode` flag:
 
 ### `acme`
 
@@ -332,7 +332,8 @@ process.exitCode = await cli.run(process.argv.slice(2));
 ```
 
 ```sh
-acme flags find --query dark
+chmod +x acme
+PATH="$PWD:$PATH" acme flags find --query dark | cat
 ```
 
 ### Piped output `cli.find` (`durationMs` omitted)
@@ -371,7 +372,7 @@ export const cli = createCli(registry, {
 
 ## Declare MCP tools
 
-Call `createMcpServer` for an SDK-free server with `fetch` (passing `Request` to `context`) and `stdio` (passing `undefined`). It supports `2026-07-28`, `2025-11-25` and `2025-06-18`. With `mcp` in `callers`, `mcp: server` adds `acme mcp` over stdio.
+Call `createMcpServer` for an SDK-free server with `fetch` (passing `Request` to `context`) and `stdio` (passing `undefined`). It supports `2026-07-28`, `2025-11-25` and `2025-06-18`. With `mcp` in `callers`, passing `mcp: server` to `createCli` adds `acme mcp` over stdio.
 
 ### `src/mcp.ts`
 
@@ -393,13 +394,15 @@ export const server = createMcpServer(registry, {
 export default { fetch: (request: Request) => server.fetch(request) };
 ```
 
-Every operation requires an `mcp` entry or nonblank `exclude.mcp` reason (blank reasons throw). Server construction fails if any MCP tool or catalog input schema lacks JSON Schema `type: "object"`.
+When `callers` includes `mcp`, each operation requires an `mcp` entry or a nonblank `exclude.mcp` reason (blank reasons throw). Server construction fails if any MCP tool or catalog input schema lacks JSON Schema `type: "object"`.
 
-Direct tools set snake-case `tool` and `title`. Using `mcp.via` names a direct tool of equal or stronger kind (`read`, `write`, `destructive`) with no direct child access. Since `via` only records coverage, the parent must invoke `ctx.call` (operation or name), which returns output or throws `OperationError`, bypasses direct exclusions, inherits the signal and resets timeouts.
+Direct tools set snake-case `tool` and `title`. Using `mcp.via` names a direct-tool operation of equal or stronger kind (`read`, `write`, `destructive`) with no direct child access. Since `via` only records coverage, the parent must invoke `ctx.call` (operation or name). It returns output or throws `OperationError`, bypasses direct exclusions, inherits the parent signal and clears `timeoutMs`.
 
 Visible `catalog: true` entries expose `search_operations`, `describe_operation`, `run_read_operation` and (for visible non-read-only writes) `run_write_operation`, rejecting non-catalog targets. Excluded names sent to `tools/call` yield `Unknown tool`, while direct `registry.call` with caller `mcp` can return the exclusion reason.
 
-Use `mcp.format(output)` to change text while keeping `Result` in `structuredContent`. Omitting `openWorld` implies `openWorldHint: true`, and `longRunning` tool descriptions ask models to wait.
+Use `mcp.format(output)` to change success text while keeping `Result` in `structuredContent`. Omitting `openWorld` implies `openWorldHint: true`, and `longRunning` tool descriptions ask models to wait.
+
+In `src/declared.ts`, `flags.set` only declares coverage and never posts a notice. The comment on `keys.rotate` applies to direct registry calls. MCP clients see `Unknown tool`.
 
 ### `src/declared.ts`
 
@@ -550,7 +553,7 @@ Call `createClient<typeof registry>` to type names and inputs without importing 
 
 Setting `caller: "ui"` sends `whocalls-caller: ui` so UI exclusions apply on registries serving `ui`. Pass an optional final `{ signal }` to abort through `fetch`.
 
-Both `createClient` and `createRemoteRegistry` return any JSON object with boolean `ok` regardless of status, even without other `Result` fields. Other replies become `WHOCALLS_BAD_RESPONSE` with the status in `why` and `changed: "unknown"`. Calls can reject before `fetch` if a `headers` callback throws.
+Both `createClient` and `createRemoteRegistry` return any JSON object with boolean `ok` regardless of status, even without other `Result` fields. For other replies, `WHOCALLS_BAD_RESPONSE` includes the status in `why`. The client reports `changed: "unknown"`. The remote registry reports `"no"` for reads and `"unknown"` otherwise. Calls can reject before `fetch` if a `headers` callback throws.
 
 ### `src/client.ts`
 
@@ -615,7 +618,7 @@ Calling `registry.denied(ctx)` lists served but refused operations with `needs`,
 
 ## Require approval
 
-A grant is a single-use approval stored and consumed by your host. Operations with `approval: "person"` or a true predicate need a registry `approval.check` (receiving operation name, validated input, hash and context) unless a trusted context confirms directly. Approval never travels in input fields like `approved`, and adapters strip host-supplied `confirmedByPerson`.
+A grant is a single-use approval stored and consumed by your host. If any operation declares `approval: "person"` or a predicate, configure `approval.check` when creating the registry. When `"person"` or a true predicate requires approval, `approval.check` receives the operation name, validated input, hash and context. A trusted direct call with `confirmedByPerson` skips that check. Approval never travels in input fields like `approved`, and adapters strip host-supplied `confirmedByPerson`.
 
 Approval follows read-only and permission checks. Missing grants return `WHOCALLS_APPROVAL_REQUIRED` before `run`, with `approvalUrl` when configured. MCP URL elicitation depends on protocol and client support, and the client performs retries.
 
@@ -637,9 +640,9 @@ Approval follows read-only and permission checks. Missing grants return `WHOCALL
 }
 ```
 
-Valid destructive CLI calls prompt before dispatch except dry runs and explicit read-only calls. Interactive confirmation defaults to no, and `--yes` confirms unless readerly detects an agent. CLI retries run only on refused unchanged calls.
+Valid destructive CLI calls require confirmation before dispatch unless dry or explicitly read-only. When the CLI can prompt in interactive text mode, it asks and defaults to no. Without a prompt, `--yes` confirms unless readerly detects an agent. The CLI retries once after confirmation only for an unconfirmed `WHOCALLS_APPROVAL_REQUIRED` with `changed: "no"`.
 
-Returning a `Failure` from `approval.check` uses your code, reason, fix and optional status. Non-`WHOCALLS_APPROVAL_REQUIRED` codes suppress prompts and elicitation. In `src/host.ts`, `GATEWAY_TOKEN` identifies trusted requests, and `unknown(name)` explains disabled names (returning `undefined` suggests closest names, though unknown CLI commands and MCP tools fail before lookup).
+Returning a `Failure` from `approval.check` uses your code, reason, fix and optional status. Other refusal codes suppress the retry prompt and URL elicitation. In `src/host.ts`, `GATEWAY_TOKEN` identifies trusted requests, and `unknown(name)` explains disabled names (returning `undefined` suggests closest names, though unknown CLI commands and MCP tools fail before lookup).
 
 ### `src/host.ts`
 
@@ -792,7 +795,7 @@ export async function consoleRegistry(
 
 A surface is the static entry list an interface exposes (`surface()` builds it without running operations). A boundary is the denial layer guarding non-read handlers across adapters.
 
-Calling `checkInterfaces` compares both directions and returns `problems` and `matrix`. Passing `mcpToolList: checkMcpToolList` from [is-mcp-ok](https://github.com/words-with-agents/is-mcp-ok) adds external checks, where generated tools can still trigger `MCP_UNDESCRIBED_PROPERTY`. Use `formatMatrix(registry)` for Markdown, or run `npx whocalls ./src/registry.ts` (loads `registry` or default export, `--json` puts the matrix in `answer`). Type stripping runs on Node 24 and Node `22.18+`, or via `NODE_OPTIONS=--experimental-strip-types` on `22.12`–`22.17`. Otherwise the binary returns `WHOCALLS_NO_TYPESCRIPT`, or `WHOCALLS_TYPESCRIPT_SYNTAX` for enums, namespaces or parameter properties.
+Calling `checkInterfaces` compares both directions and returns `problems` and `matrix`. Passing `mcpToolList: checkMcpToolList` from [is-mcp-ok](https://github.com/words-with-agents/is-mcp-ok) adds external checks. Built-in checks still warn `MCP_UNDESCRIBED_PROPERTY` on generated tools with undescribed properties. Use `formatMatrix(registry)` from `whocalls` for Markdown, or run `npx whocalls ./src/registry.ts` (loads `registry` or default export, `--json` puts the matrix in `answer`). Loading `.ts` uses the [Node type-stripping rules](#build-a-cli) above. Otherwise the binary returns `WHOCALLS_NO_TYPESCRIPT`, or `WHOCALLS_TYPESCRIPT_SYNTAX` for enums, namespaces or parameter properties.
 
 The complete, handwritten and boundary examples yield no problems.
 
@@ -911,7 +914,7 @@ export const { problems } = await checkBoundary(registry, [http], {
 });
 ```
 
-Handwritten adapters use `mcpSurface(registry, tools)` (including `via`), `cliSurface(commands)`, `httpSurface(manifest)` (reads `operations` only) and `uiSurface(scan)` (one action per file). Standalone entries need `{ id, only: reason }`. Use `toolOf(operation)` for a direct tool (`undefined` if none) and `toolHints(operation)` for annotations.
+Handwritten adapters use `mcpSurface(registry, tools)` (including `via`), `cliSurface(commands)`, `httpSurface(manifest)` (reads `operations` only) and `uiSurface(scan)` (one action per file). Standalone entries need `{ id, only: reason }`. Use `toolOf(operation)` and `toolHints(operation)` from `whocalls/mcp` for a direct tool (`undefined` if none) and its annotations.
 
 ### `src/handwritten.ts`
 
@@ -962,7 +965,7 @@ export const { problems } = checkInterfaces(registry, {
 
 Static scanning finds UI call sites in source files, whereas `onCall` counts observed runtime calls.
 
-Calling `scanClientCalls` maps relative paths to calls and omits empty files. It recurses `include` (default `["src"]`) for `client` names (default `["client"]`) across JS, TS, Vue and Svelte, skipping `node_modules`, `dist` and `.git`. The scanner matches two-segment chains, multiline access, optional chaining, quoted brackets and literal `client.call("flags.set", ...)`. Dynamic names, unconfigured aliases and direct `fetch` are invisible. Comments count, and helper calls map to the file holding the call. Calling `client.value.toString()` misses the lowercase pattern, though lowercase false positives can yield `UNKNOWN_OPERATION`.
+Calling `scanClientCalls` maps relative paths to calls and omits empty files. It recurses `include` (default `["src"]`) for `client` names (default `["client"]`) across JS, TS, Vue and Svelte, skipping `node_modules`, `dist` and `.git`. The scanner matches chains of two or more segments, multiline access, optional chaining, quoted brackets and literal `client.call("flags.set", ...)`. Dynamic names, unconfigured aliases and direct `fetch` are invisible. Comments count, and helper calls map to the file holding the call. Calling `client.value.toString()` misses the lowercase pattern, though lowercase false positives can yield `UNKNOWN_OPERATION`.
 
 ### `src/scan.ts`
 
@@ -1041,22 +1044,22 @@ await counted.call("flags.find", {}, { caller: "ui", app });
 
 Individual flags override fields in `--input`. No local timeout applies by default. A timeout aborts the signal and races the handler, so code ignoring the signal can continue.
 
-| Option or metadata     | Behavior                                                                                                                                                                                                             |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--input <value>`      | Accepts JSON, `@file` (relative to `cwd` or process directory) or `-` for stdin                                                                                                                                      |
-| `--timeout <ms>`       | Whole milliseconds `1` to `2147483647`, overrides handler timeout                                                                                                                                                    |
-| Flag parsing           | Nullable flags accept `null`, scalar unions try types in order (preferring unrestricted text), enums enforce listed values, repeated array flags append, object unions expose all properties and require shared ones |
-| `cli.command`          | Replaces default dotted command words                                                                                                                                                                                |
-| `cli.positional`       | Reserves required inputs and fills optional ones in order (`<req>` and `[opt]` in help)                                                                                                                              |
-| `cli.default: true`    | Runs command on parent group (needs at least two words, unique in group, labeled `(default)`)                                                                                                                        |
-| `cli.format(output)`   | Replaces text output on success                                                                                                                                                                                      |
-| `cli.exitCode(output)` | Overrides successful exit code without changing `ok`                                                                                                                                                                 |
-| `longRunning: true`    | Adds a minutes warning to help, skips registry timeout, shows text progress after 2 seconds                                                                                                                          |
-| `timeoutMs`            | Operation timeout overrides registry default                                                                                                                                                                         |
+| Option or metadata     | Behavior                                                                                                                                                                                                                                |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--input <value>`      | Accepts JSON, `@file` (relative to `cwd` or process directory) or `-` for stdin                                                                                                                                                         |
+| `--timeout <ms>`       | Whole milliseconds `1` to `2147483647`, overrides handler timeout                                                                                                                                                                       |
+| Flag parsing           | Nullable flags accept `null`, scalar unions try types in order (preferring unrestricted text), enums enforce listed values, repeated array flags append, object unions expose all properties and require those required in every branch |
+| `cli.command`          | Replaces default dotted command words                                                                                                                                                                                                   |
+| `cli.positional`       | Reserves required inputs and fills optional ones in order (`<req>` and `[opt]` in help)                                                                                                                                                 |
+| `cli.default: true`    | Runs command on parent group (needs at least two words, unique in group, labeled `(default)`)                                                                                                                                           |
+| `cli.format(output)`   | Replaces text output on success                                                                                                                                                                                                         |
+| `cli.exitCode(output)` | Overrides successful exit code without changing `ok`                                                                                                                                                                                    |
+| `longRunning: true`    | Adds a minutes warning to help, skips registry timeout, shows text progress after 2 seconds                                                                                                                                             |
+| `timeoutMs`            | Operation timeout overrides registry default                                                                                                                                                                                            |
 
 ## Results and failures
 
-Rejections before `run` report `changed: "no"`. A write that throws or times out may have mutated state, so check before retrying `changed: "unknown"`. An `OperationError` keeps its code (HTTP `status` or `500`, normally CLI exit `1`) and may set `changed: "no"`. JSON objects in `OperationError.details` reach callers in `failure.details`, omitted from CLI human text. Write and destructive operations need `report(output, input)` (`ResultOf` requires a message), and a throwing `report` yields `WHOCALLS_FAILED` even after a write. Unrecognized CLI commands return `WHOCALLS_USAGE` with exit `2`.
+Rejections before `run` report `changed: "no"`. A write that throws or times out may have mutated state, so check before retrying `changed: "unknown"`. An `OperationError` keeps its code (HTTP `status` or `500`, normally CLI exit `1`) and may set `changed: "no"`. JSON objects in `OperationError.details` reach callers in `failure.details`, omitted from CLI human text. Write and destructive operations need `report(output, input)` (`ResultOf` requires a success message), and a throwing `report` yields `WHOCALLS_FAILED` even after a write. Unrecognized CLI commands return `WHOCALLS_USAGE` with exit `2`.
 
 | Code                         | HTTP status | CLI exit code | Meaning                                                                                                              |
 | ---------------------------- | ----------- | ------------- | -------------------------------------------------------------------------------------------------------------------- |
@@ -1065,8 +1068,8 @@ Rejections before `run` report `changed: "no"`. A write that throws or times out
 | `WHOCALLS_INVALID_INPUT`     | 400         | 2             | Validation failed. `issues` lists paths and messages.                                                                |
 | `WHOCALLS_READ_ONLY`         | 403         | 1             | Requested input writes in read-only mode.                                                                            |
 | `WHOCALLS_NOT_ALLOWED`       | 403         | 1             | Permission hook refused. `needs` says what is missing.                                                               |
-| `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | No grant or trusted confirmation was available. `approvalUrl` says where.                                            |
-| `WHOCALLS_TIMEOUT`           | 504         | 1             | Handler exceeded its `timeoutMs` or the registry default.                                                            |
+| `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | Approval missing. Optional `approvalUrl` points to the approval page.                                                |
+| `WHOCALLS_TIMEOUT`           | 504         | 1             | The call exceeded its effective time limit.                                                                          |
 | `WHOCALLS_FAILED`            | 500         | 1             | Unexpected handler or `report` error hidden from callers and sent to [`onCall`](#trace-ui-calls).                    |
 | `WHOCALLS_HOST_FAILED`       | 500         | 1             | Adapter caught a throwing host hook (`context`, `allow`, `approval.check`, `unknown`, `caller`) and hid its message. |
 
@@ -1083,20 +1086,20 @@ HTTP-only rejections (never returned by the CLI):
 
 ## Check findings
 
-| Code                         | Severity | Cause and remedy                                                            |
-| ---------------------------- | -------- | --------------------------------------------------------------------------- |
-| `MISSING`                    | error    | Uncovered, unexcluded operation. Serve it or add `exclude.<caller>`.        |
-| `EXCLUDED_BUT_SERVED`        | error    | Excluded operation still served. Remove it or its exclusion.                |
-| `UNKNOWN_ENTRY`              | error    | Unmapped entry. Map it or add `{ id, only: reason }`.                       |
-| `UNKNOWN_OPERATION`          | error    | Entry names a nonexistent operation. Fix or remove it.                      |
-| `NO_SURFACE`                 | error    | Listed caller has no surface. Pass its surface to `checkInterfaces`.        |
-| `MULTI_OPERATION_ACTION`     | warning  | UI action calls several non-reads. Split or add a backend operation.        |
-| `MCP_HINT_MISMATCH`          | error    | Declared tool annotations differ from operation hints. Align them.          |
-| `MCP_OUTPUT_SCHEMA_MISMATCH` | error    | Declared tool output schema missing or differs. Match registry schema.      |
-| `MCP_UNDESCRIBED_PROPERTY`   | warning  | Top-level input property lacks description. Add schema description.         |
-| `MCP_TOO_MANY_TOOLS`         | warning  | Over `30` MCP tools exposed. Group with `via` or `catalog`.                 |
-| `HANDLER_RAN`                | error    | Boundary probe reached a write handler. Enforce checks via `registry.call`. |
-| `NOT_REACHED`                | warning  | Invalid input blocked a boundary probe. Supply valid probe input.           |
+| Code                         | Severity | Cause and remedy                                                               |
+| ---------------------------- | -------- | ------------------------------------------------------------------------------ |
+| `MISSING`                    | error    | Uncovered, unexcluded operation. Serve it or add `exclude.<caller>`.           |
+| `EXCLUDED_BUT_SERVED`        | error    | Excluded operation still served. Remove it or its exclusion.                   |
+| `UNKNOWN_ENTRY`              | error    | Unmapped entry. Map it or add `{ id, only: reason }`.                          |
+| `UNKNOWN_OPERATION`          | error    | Entry names a nonexistent operation. Fix or remove it.                         |
+| `NO_SURFACE`                 | error    | Listed caller has no surface. Pass its surface to `checkInterfaces`.           |
+| `MULTI_OPERATION_ACTION`     | warning  | UI action calls several non-reads. Split or add a backend operation.           |
+| `MCP_HINT_MISMATCH`          | error    | Declared tool annotations differ from operation hints. Align them.             |
+| `MCP_OUTPUT_SCHEMA_MISMATCH` | error    | Declared tool output schema missing or differs. Match registry schema.         |
+| `MCP_UNDESCRIBED_PROPERTY`   | warning  | Top-level input property lacks description. Add schema description.            |
+| `MCP_TOO_MANY_TOOLS`         | warning  | Over `30` MCP tools exposed. Group with `via` or `catalog`.                    |
+| `HANDLER_RAN`                | error    | Boundary probe reached a non-read handler. Enforce checks via `registry.call`. |
+| `NOT_REACHED`                | warning  | Invalid input blocked a boundary probe. Supply valid probe input.              |
 
 ## License
 
