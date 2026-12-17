@@ -35,3 +35,4 @@ On Maxi's machines, run installs, builds and test suites through `fj <cmd>`, and
 - A `catch` that swallows an error says why in one line.
 - A fallback needs a caller that produces that input.
 - Commits and PR titles are conventional commits: `type(scope): summary`, lowercase after the colon.
+- Follow [docs/STRUCTURE.md](docs/STRUCTURE.md) for the README sections, examples and length.
