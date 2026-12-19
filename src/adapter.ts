@@ -33,7 +33,8 @@ export async function resultOf(
   call: { operation: string; base: string; failed(failure: Failure): Result },
 ): Promise<Result> {
   const body = parseJson(await response.text());
-  if (isRecord(body) && typeof body.ok === "boolean") return body as Result;
+  if (isRecord(body) && (body.ok === true || (body.ok === false && isRecord(body.failure))))
+    return body as Result;
   return call.failed({
     code: "WHOCALLS_BAD_RESPONSE",
     why: `${call.base} answered ${call.operation} with HTTP ${response.status} and no whocalls Result.`,
