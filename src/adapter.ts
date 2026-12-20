@@ -24,17 +24,30 @@ export function refusal(operation: string, failure: Failure): Result {
   return { ok: false, operation, changed: "no", failure, durationMs: 0 };
 }
 
-/**
- * The `Result` in a handler's answer, whatever its status. Anything else is not from the handler
- * but from a proxy or an authentication layer in front of it, and becomes `WHOCALLS_BAD_RESPONSE`.
- */
+function isResultFor(body: unknown, operation: string): body is Result {
+  if (!isRecord(body) || typeof body.durationMs !== "number") return false;
+  if (body.ok === true) {
+    // JSON leaves out output when the handler returns undefined.
+    return body.operation === operation && (body.changed === "yes" || body.changed === "no");
+  }
+  return (
+    body.ok === false &&
+    // The handler can refuse a request before it knows the operation.
+    (body.operation === operation || body.operation === "") &&
+    (body.changed === "no" || body.changed === "unknown") &&
+    isRecord(body.failure) &&
+    typeof body.failure.code === "string" &&
+    typeof body.failure.why === "string"
+  );
+}
+
+/** Read the operation's result regardless of the HTTP status. */
 export async function resultOf(
   response: Response,
   call: { operation: string; base: string; failed(failure: Failure): Result },
 ): Promise<Result> {
   const body = parseJson(await response.text());
-  if (isRecord(body) && (body.ok === true || (body.ok === false && isRecord(body.failure))))
-    return body as Result;
+  if (isResultFor(body, call.operation)) return body;
   return call.failed({
     code: "WHOCALLS_BAD_RESPONSE",
     why: `${call.base} answered ${call.operation} with HTTP ${response.status} and no whocalls Result.`,
