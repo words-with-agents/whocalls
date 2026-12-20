@@ -76,7 +76,7 @@ interface OperationDefinition<App, Input, Output, Accepts = Input> {
   longRunning?: true;
   /** `true` when it reaches outside the app, such as a third-party API; `false` when it stays inside. MCP `openWorldHint`. */
   openWorld?: boolean;
-  /** This route's body limit in bytes, in place of the handler's `maxBytes`, and the status of a success, 200 to 299. Not with `exclude.http`. */
+  /** This route's body limit in bytes, in place of the handler's `maxBytes`, and the status of a success, 200 to 299 except 204 and 205. Not with `exclude.http`. */
   http?: { maxBytes?: number; status?: number };
   mcp?:
     | { tool: string; title: string; format?(output: Output): string }
@@ -213,7 +213,7 @@ The pipeline, in order. The first failing step returns its failure.
 
 **Output.** `output` is the contract for callers, not a step of the pipeline: step 7's return value goes to `report` and the `Result` without validation. A handler that returns another shape still succeeds, because failing a call whose side effects already ran helps no one, and a schema check on every call costs time for a mistake the type already catches. `createRegistry` throws only when `output` has no `~standard.jsonSchema.output`.
 
-**HTTP entry.** `http.maxBytes` must be a positive whole number and `http.status` a whole number from 200 to 299, and `http` with `exclude.http` is a definition error. The status applies to a successful result only; a failure keeps the status of its code.
+**HTTP entry.** `http.maxBytes` must be a positive whole number and `http.status` a whole number from 200 to 299. The registry rejects 204 and 205 because every call returns a JSON result. Setting both `http` and `exclude.http` is a definition error. The status applies only to a successful result. A failure keeps the status of its code.
 
 `registry.call` throws only when host code it runs before the handler throws: `allow`, `approval.check` or `unknown`. `allow` may be async, for a host whose permissions need a lookup, such as a section grant in a database, so `list` is async and every adapter awaits it: `tools/list`, the manifest and CLI help. `list` runs `allow` for the listed operations side by side, and `call` runs the same `allow`, so for one context the list and the call agree. `denied` runs the same verdicts and keeps the rest: `needs` from `allow`, or "a session that can write" for a write that read-only mode drops. Adapters show it so a caller can tell a missing permission from a missing feature. A host that already holds the permissions loads them in its adapter's `context()` and returns a plain verdict. Authentication, and its 401, runs in the host before `fetch`.
 

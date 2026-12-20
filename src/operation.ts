@@ -136,7 +136,7 @@ export interface OperationDefinition<App, Input, Output, Accepts = Input> {
   http?: {
     /** Largest request body in bytes for this route, in place of the handler's `maxBytes`. */
     maxBytes?: number;
-    /** The status of a successful call, 200 to 299. Defaults to 200; 202 fits an operation that only queues work. */
+    /** Success status, 200 to 299 except 204 and 205. Defaults to 200. Use 202 for queued work. */
     status?: number;
   };
   cli?: CliEntry<Output>;

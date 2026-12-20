@@ -494,6 +494,9 @@ function assertDefinitions(
       if (status !== undefined && !(Number.isInteger(status) && status >= 200 && status <= 299)) {
         fail(`http.status ${status} is not a success status, 200 to 299.`);
       }
+      if (status === 204 || status === 205) {
+        fail(`http.status ${status} cannot carry the JSON result. Use 200 instead.`);
+      }
     }
     for (const [caller, reason] of Object.entries(op.exclude ?? {})) {
       // A built-in caller is fine unserved: one operation list feeds registries with different callers.

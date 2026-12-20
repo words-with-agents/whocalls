@@ -506,7 +506,7 @@ export default { fetch: (request: Request) => handler.fetch(request) };
 
 Optional `output` needs Standard JSON Schema support and types handler returns without validation. Literal names in `registry.call` check input and infer output, while `string` accepts unknown input. HTTP `outputSchema` describes operation output, whereas MCP `outputSchema` describes the full `structuredContent` `Result`.
 
-Route options set `http.status` (`200`–`299`) and `http.maxBytes`, conflicting with `exclude.http`. Successful `204` or `205` responses throw because `Response.json` cannot attach a body. This example sets status `202` and `256` bytes.
+Set `http.status` to a 2xx code that allows a JSON body. The registry rejects `204` and `205`. Use `http.maxBytes` to limit the request body. Neither option can appear with `exclude.http`. This example sets status `202` and a limit of `256` bytes.
 
 ### `src/output.ts`
 
