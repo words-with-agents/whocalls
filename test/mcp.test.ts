@@ -338,7 +338,10 @@ describe("tools/list", () => {
   it("caches schema conversions and serves immutable tool entries", async () => {
     let inputCalls = 0;
     let outputCalls = 0;
-    const rawInput = { type: "object", properties: { id: { type: "string", description: "Id." } } };
+    const rawInput = {
+      type: "object",
+      properties: { id: { type: "string", description: "Id." }, ["__proto__"]: { type: "string" } },
+    };
     const rawOutput = { type: "object", properties: { ok: { type: "boolean" } } };
     const input = {
       "~standard": {
@@ -384,6 +387,7 @@ describe("tools/list", () => {
     const second = await listTools(server);
     server.surface();
 
+    expect(first[0]?.inputSchema.properties).toStrictEqual(rawInput.properties);
     expect(inputCalls).toBe(1);
     expect(outputCalls).toBe(1);
     expect(first[0]).toBe(second[0]);

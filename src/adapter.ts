@@ -59,11 +59,8 @@ const outputSchemas = new WeakMap<object, Record<string, unknown>>();
 export function freezeJson<T>(value: T): T {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return Object.freeze(value.map(freezeJson)) as unknown as T;
-  const copy: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value)) {
-    copy[key] = freezeJson(item);
-  }
-  return Object.freeze(copy) as T;
+  const entries = Object.entries(value).map(([key, item]) => [key, freezeJson(item)]);
+  return Object.freeze(Object.fromEntries(entries)) as T;
 }
 
 /** The input's JSON Schema, as every interface publishes it. */
