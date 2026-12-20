@@ -251,6 +251,8 @@ describe("http entry", () => {
 
   it.each([
     [{ status: 199 }, "http.status 199 is not a success status, 200 to 299."],
+    [{ status: 204 }, "http.status 204 cannot carry the JSON result. Use 200 instead."],
+    [{ status: 205 }, "http.status 205 cannot carry the JSON result. Use 200 instead."],
     [{ status: 301 }, "http.status 301 is not a success status, 200 to 299."],
     [{ status: 202.5 }, "http.status 202.5 is not a success status, 200 to 299."],
     [{ maxBytes: 0 }, "http.maxBytes 0 is not a positive whole number of bytes."],
