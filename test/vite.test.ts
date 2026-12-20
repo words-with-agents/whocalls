@@ -1,4 +1,12 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vite-plus/test";
@@ -37,6 +45,50 @@ describe("scanClientCalls", () => {
     expect(
       Object.keys(scanClientCalls({ root, include: ["complete"], client: ["client", "api"] })),
     ).toHaveLength(5);
+  });
+
+  it("prunes skipped directories before descending and handles symlinks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "whocalls-vite-prune-"));
+    const lockedDirs: string[] = [];
+    try {
+      mkdirSync(join(dir, "src/dist-utils"), { recursive: true });
+      mkdirSync(join(dir, "src/node_modules/pkg"), { recursive: true });
+      mkdirSync(join(dir, "node_modules/locked"), { recursive: true });
+      mkdirSync(join(dir, "dist/locked"), { recursive: true });
+      mkdirSync(join(dir, ".git/locked"), { recursive: true });
+
+      writeFileSync(join(dir, "src/App.ts"), "client.flags.find({});\n");
+      writeFileSync(join(dir, "src/dist-utils/Helper.ts"), "client.flags.export({});\n");
+      writeFileSync(join(dir, "src/node_modules/pkg/Ignored.ts"), "client.flags.set({});\n");
+      writeFileSync(join(dir, "dist/Built.js"), "client.cache.clear({});\n");
+      writeFileSync(join(dir, "Target.ts"), "client.notices.post({});\n");
+      symlinkSync(join(dir, "Target.ts"), join(dir, "src/Linked.ts"));
+      // A directory symlink must not be followed (would loop otherwise).
+      symlinkSync(join(dir, "src"), join(dir, "src/loop"));
+
+      if (process.getuid?.() !== 0) {
+        for (const name of ["node_modules/locked", "dist/locked", ".git/locked"]) {
+          const locked = join(dir, name);
+          chmodSync(locked, 0o000);
+          lockedDirs.push(locked);
+        }
+      }
+
+      expect(scanClientCalls({ root: dir, include: ["src", "dist"] })).toEqual({
+        "src/App.ts": ["flags.find"],
+        "src/Linked.ts": ["notices.post"],
+        "src/dist-utils/Helper.ts": ["flags.export"],
+      });
+      expect(scanClientCalls({ root: dir, include: ["."] })).toEqual({
+        "Target.ts": ["notices.post"],
+        "src/App.ts": ["flags.find"],
+        "src/Linked.ts": ["notices.post"],
+        "src/dist-utils/Helper.ts": ["flags.export"],
+      });
+    } finally {
+      for (const locked of lockedDirs) chmodSync(locked, 0o700);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

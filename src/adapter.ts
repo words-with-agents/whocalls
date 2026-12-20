@@ -52,14 +52,36 @@ function parseJson(text: string): unknown {
   }
 }
 
+const inputSchemas = new WeakMap<object, Record<string, unknown>>();
+const outputSchemas = new WeakMap<object, Record<string, unknown>>();
+
+/** Deep-clones and freezes a JSON value so callers cannot mutate cached schemas or inputs. */
+export function freezeJson<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return Object.freeze(value.map(freezeJson)) as unknown as T;
+  const entries = Object.entries(value).map(([key, item]) => [key, freezeJson(item)]);
+  return Object.freeze(Object.fromEntries(entries)) as T;
+}
+
 /** The input's JSON Schema, as every interface publishes it. */
 export function jsonSchemaOf(op: Operation<never>): Record<string, unknown> {
-  return op.input["~standard"].jsonSchema.input({ target: "draft-2020-12" });
+  let schema = inputSchemas.get(op.input);
+  if (schema === undefined) {
+    schema = freezeJson(op.input["~standard"].jsonSchema.input({ target: "draft-2020-12" }));
+    inputSchemas.set(op.input, schema);
+  }
+  return schema;
 }
 
 /** The output's JSON Schema as written, or `undefined` for an operation with no `output`. */
 export function outputSchemaOf(op: Operation<never>): Record<string, unknown> | undefined {
-  return op.output?.["~standard"].jsonSchema.output({ target: "draft-2020-12" });
+  if (op.output === undefined) return undefined;
+  let schema = outputSchemas.get(op.output);
+  if (schema === undefined) {
+    schema = freezeJson(op.output["~standard"].jsonSchema.output({ target: "draft-2020-12" }));
+    outputSchemas.set(op.output, schema);
+  }
+  return schema;
 }
 
 /**
