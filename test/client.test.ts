@@ -119,11 +119,32 @@ describe("a call's signal and an answer that is not a Result", () => {
     ]);
   });
 
+  it("keeps a refusal made before the handler knows the operation", async () => {
+    const foreign = createClient<typeof registry>({
+      baseUrl: "/operations",
+      fetch: viaHandler,
+      headers: { origin: "https://other.example" },
+    });
+    expect(await foreign.flags.find({})).toMatchObject({
+      ok: false,
+      operation: "",
+      changed: "no",
+      failure: { code: "WHOCALLS_FORBIDDEN_ORIGIN" },
+    });
+  });
+
   it.each([
     ["an HTML page from a proxy", "<html>Bad gateway</html>", 502, 502],
     ["an empty body", "", 401, 401],
     ["a login page with a 200", "<html>Sign in</html>", 200, 502],
     ["JSON that is not a Result", '{"error":"unauthorized"}', 401, 401],
+    ["a generic acknowledgement", '{"ok":true}', 200, 502],
+    [
+      "a failure without a reason",
+      '{"ok":false,"operation":"flags.find","changed":"no","durationMs":1,"failure":{"code":"DENIED"}}',
+      403,
+      403,
+    ],
     ["a refusal without a failure", '{"ok":false,"code":"NOT_FOUND"}', 404, 404],
   ])("returns a failure for %s", async (_what, body, answered, status) => {
     const client = createClient<typeof registry>({

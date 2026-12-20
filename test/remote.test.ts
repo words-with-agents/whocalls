@@ -302,6 +302,21 @@ describe("a remote registry", () => {
   });
   const ctx = { caller: "cli", app: undefined };
 
+  it("does not mistake a status response for a successful import", async () => {
+    const jobs = createRemoteRegistry({
+      manifest,
+      baseUrl: BASE,
+      callers: ["cli"],
+      fetch: async () => Response.json(ok("jobs.status")),
+    });
+    expect(await jobs.call("jobs.import", {}, ctx)).toMatchObject({
+      ok: false,
+      operation: "jobs.import",
+      changed: "unknown",
+      failure: { code: "WHOCALLS_BAD_RESPONSE" },
+    });
+  });
+
   it("stops waiting at its timeout, unless the operation is long running", async () => {
     // Answers after 50 ms, or fails when the call's signal aborts first.
     const slow: Fetch = (input, init) =>
