@@ -3,6 +3,7 @@
 import {
   callContext,
   foreignOrigin,
+  freezeJson,
   HostFailure,
   hostStep,
   isRecord,
@@ -99,11 +100,17 @@ export function createMcpServer<App>(
 ): McpServer {
   /** Tool name to operation. */
   const tools = new Map<string, Operation<App>>();
+  /** Prebuilt immutable tool listing entries for operations with their own tool. */
+  const toolEntries = new Map<Operation<App>, McpTool>();
   for (const op of registry.operations) {
     if (!op.mcp || "via" in op.mcp) continue;
     // Converted once here too, so an input that is not an object fails at startup, not at tools/list.
-    inputSchemaOf(op);
-    if ("tool" in op.mcp) tools.set(op.mcp.tool, op);
+    if ("tool" in op.mcp) {
+      tools.set(op.mcp.tool, op);
+      toolEntries.set(op, freezeJson(buildTool(op, op.mcp)));
+    } else {
+      inputSchemaOf(op);
+    }
   }
   const catalog = registry.operations.filter((op) => op.mcp && "catalog" in op.mcp);
   const catalogTools = new Set<string>(
@@ -146,9 +153,17 @@ export function createMcpServer<App>(
 
   /** The tools for `listed`, the operations `registry.list` returns, or all of them for the surface. */
   function toolsOf(listed: readonly Operation<App>[], readOnly: boolean): McpTool[] {
-    const list = listed.flatMap((op) => toolOf(op) ?? []);
-    const listedCatalog = listed.filter((op) => op.mcp && "catalog" in op.mcp);
-    if (listedCatalog.length > 0) list.push(...catalogToolList(listedCatalog, readOnly));
+    const list: McpTool[] = [];
+    let listedCatalog: Operation<App>[] | undefined;
+    for (const op of listed) {
+      const tool = toolEntries.get(op);
+      if (tool) {
+        list.push(tool);
+      } else if (op.mcp && "catalog" in op.mcp) {
+        (listedCatalog ??= []).push(op);
+      }
+    }
+    if (listedCatalog) list.push(...catalogToolList(listedCatalog, readOnly));
     return list;
   }
 
@@ -540,14 +555,17 @@ export function toolOf(op: Operation<never> & { mcp: { tool: string } }): McpToo
 export function toolOf(op: Operation<never>): McpTool | undefined;
 export function toolOf(op: Operation<never>): McpTool | undefined {
   if (!op.mcp || !("tool" in op.mcp)) return undefined;
-  const { tool, title } = op.mcp;
+  return buildTool(op, op.mcp);
+}
+
+function buildTool(op: Operation<never>, entry: { tool: string; title: string }): McpTool {
   return {
-    name: tool,
-    title,
+    name: entry.tool,
+    title: entry.title,
     description: descriptionOf(op),
     inputSchema: inputSchemaOf(op),
     ...outputSchema(op),
-    annotations: { title, ...toolHints(op) },
+    annotations: { title: entry.title, ...toolHints(op) },
   };
 }
 
@@ -718,9 +736,20 @@ function json(status: number, body: JsonRpcResponse): Response {
   return Response.json(body, { status });
 }
 
+const mcpOutputSchemas = new WeakMap<
+  Record<string, unknown>,
+  NonNullable<McpTool["outputSchema"]>
+>();
+
 function outputSchema(op: Operation<never>): { outputSchema?: McpTool["outputSchema"] } {
   const output = outputSchemaOf(op);
-  return output ? { outputSchema: mcpOutputSchema(output) } : {};
+  if (output === undefined) return {};
+  let wrapped = mcpOutputSchemas.get(output);
+  if (wrapped === undefined) {
+    wrapped = freezeJson(mcpOutputSchema(output));
+    mcpOutputSchemas.set(output, wrapped);
+  }
+  return { outputSchema: wrapped };
 }
 
 function inputSchemaOf(op: Operation<never>): McpTool["inputSchema"] {
@@ -731,7 +760,7 @@ function inputSchemaOf(op: Operation<never>): McpTool["inputSchema"] {
       'an MCP tool takes an object, so its input schema needs type "object".',
     );
   }
-  return { ...schema, type: "object" };
+  return schema as McpTool["inputSchema"];
 }
 
 // The one Node import: loaded only when stdio runs without streams, so fetch stays web-platform only.

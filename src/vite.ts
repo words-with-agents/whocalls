@@ -1,9 +1,9 @@
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import type { ClientScan } from "./interfaces.ts";
 
 const EXTENSIONS = /\.(?:[cm]?[jt]sx?|vue|svelte)$/;
-const SKIPPED = /(?:^|\/)(?:node_modules|dist|\.git)\//;
+const SKIPPED = new Set(["node_modules", "dist", ".git"]);
 
 export interface ScanOptions {
   /** The project root. File names in the result are relative to it. */
@@ -36,12 +36,12 @@ export function scanClientCalls(options: ScanOptions): ClientScan {
 
   const scan: ClientScan = {};
   for (const dir of options.include ?? ["src"]) {
-    for (const entry of readdirSync(join(root, dir), { recursive: true, encoding: "utf8" })) {
-      const file = relative(root, join(root, dir, entry))
-        .split("\\")
-        .join("/");
-      if (!EXTENSIONS.test(file) || SKIPPED.test(`/${file}`)) continue;
-      const source = readFileSync(join(root, file), "utf8");
+    const start = join(root, dir);
+    const relStart = relative(root, start).split("\\").join("/");
+    if (relStart !== "" && relStart.split("/").some((segment) => SKIPPED.has(segment))) continue;
+    for (const full of walkSourceFiles(start)) {
+      const file = relative(root, full).split("\\").join("/");
+      const source = readFileSync(full, "utf8");
       const calls = new Set<string>();
       for (const match of source.matchAll(chain)) {
         const segments = [...match[1]!.matchAll(/[a-z][a-z0-9-]*/g)].map(([word]) => word);
@@ -52,6 +52,21 @@ export function scanClientCalls(options: ScanOptions): ClientScan {
     }
   }
   return scan;
+}
+
+function walkSourceFiles(dir: string, files: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (!SKIPPED.has(entry.name)) walkSourceFiles(join(dir, entry.name), files);
+      continue;
+    }
+    if (!EXTENSIONS.test(entry.name)) continue;
+    const full = join(dir, entry.name);
+    if (entry.isFile() || (entry.isSymbolicLink() && statSync(full).isFile())) {
+      files.push(full);
+    }
+  }
+  return files;
 }
 
 export interface WhocallsUiOptions extends Omit<ScanOptions, "root"> {

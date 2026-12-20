@@ -334,6 +334,65 @@ describe("tools/list", () => {
     );
     expect(problems.filter((problem) => problem.caller === "mcp")).toEqual([]);
   });
+
+  it("caches schema conversions and serves immutable tool entries", async () => {
+    let inputCalls = 0;
+    let outputCalls = 0;
+    const rawInput = { type: "object", properties: { id: { type: "string", description: "Id." } } };
+    const rawOutput = { type: "object", properties: { ok: { type: "boolean" } } };
+    const input = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "test",
+        validate: (value: unknown) => ({ value: value as { id: string } }),
+        jsonSchema: {
+          input: () => {
+            inputCalls += 1;
+            return rawInput;
+          },
+          output: () => rawInput,
+        },
+      },
+    };
+    const output = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "test",
+        validate: (value: unknown) => ({ value: value as { ok: boolean } }),
+        jsonSchema: {
+          input: () => rawOutput,
+          output: () => {
+            outputCalls += 1;
+            return rawOutput;
+          },
+        },
+      },
+    };
+    const op = defineOperation()({
+      name: "items.get",
+      kind: "read",
+      description: "Gets an item.",
+      input,
+      output,
+      run: () => ({ ok: true }),
+      mcp: { tool: "get_item", title: "Get item" },
+    });
+    const reg = createRegistry([op], { name: "items", version: "1.0.0", callers: ["mcp"] });
+    const server = createMcpServer(reg, { context: () => ({ app: undefined }) });
+
+    const first = await listTools(server);
+    const second = await listTools(server);
+    server.surface();
+
+    expect(inputCalls).toBe(1);
+    expect(outputCalls).toBe(1);
+    expect(first[0]).toBe(second[0]);
+    expect(Object.isFrozen(first[0])).toBe(true);
+    expect(Object.isFrozen(first[0]?.inputSchema.properties)).toBe(true);
+    // Caching clones before freezing so caller-owned schema objects stay untouched.
+    expect(Object.isFrozen(rawInput)).toBe(false);
+    expect(Object.isFrozen(rawOutput)).toBe(false);
+  });
 });
 
 describe("tools/call", () => {
