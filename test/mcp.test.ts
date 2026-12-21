@@ -949,4 +949,42 @@ describe("hints and caching", () => {
     const { body } = await modern(server, "tools/list");
     expect(resultOf(body)).toMatchObject({ ttlMs: 0, cacheScope: "private" });
   });
+
+  it("describes a listed catalog operation even when a custom registry cannot load denials", async () => {
+    const { server } = setup(
+      { app: createApp("operator") },
+      {
+        ...registry,
+        async denied() {
+          throw new Error("denials unavailable");
+        },
+      },
+    );
+    const result = await call(server, "describe_operation", { name: "flags.export" });
+    expect(result.isError).toBeUndefined();
+  });
+
+  it("checks only the requested catalog operation in describe_operation", async () => {
+    let allowCalls = 0;
+    const counted = createRegistry([...operations, addNote, pinNote], {
+      ...registry.options,
+      allow: (_ctx, op) => {
+        allowCalls += 1;
+        return op.name === "notes.pin" ? ({ needs: "admin" } as const) : (true as const);
+      },
+    });
+    const app = createApp("operator");
+    const server = createMcpServer(counted, { context: () => ({ app, user: { id: "u1" } }) });
+
+    const allowed = await call(server, "describe_operation", { name: "flags.export" });
+    expect(allowed.isError).toBeUndefined();
+    expect(allowCalls).toBe(1);
+
+    allowCalls = 0;
+    const denied = await call(server, "describe_operation", { name: "notes.pin" });
+    expect(denied.structuredContent).toMatchObject({
+      failure: { code: "WHOCALLS_NOT_ALLOWED", needs: "admin" },
+    });
+    expect(allowCalls).toBe(1);
+  });
 });
