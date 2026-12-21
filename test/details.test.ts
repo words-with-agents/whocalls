@@ -1,4 +1,3 @@
-import { PassThrough } from "node:stream";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import * as v from "valibot";
 import { expect, it } from "vite-plus/test";
@@ -8,6 +7,7 @@ import { createHttpHandler } from "../src/http.ts";
 import { createRegistry, defineOperation, OperationError } from "../src/index.ts";
 import { createMcpServer, toolOf } from "../src/mcp.ts";
 import { createRemoteRegistry, fetchManifest } from "../src/remote.ts";
+import { fakeIo } from "./fake-io.ts";
 
 const details = { holder: { id: "u2", since: 1700000000 }, retry: [1, 2], queued: null };
 
@@ -81,20 +81,9 @@ it("is in MCP structuredContent, which the outputSchema allows", async () => {
 });
 
 async function cli(tty: boolean, argv: string[]) {
-  let stdout = "";
-  let stderr = "";
-  const stdin = Object.assign(new PassThrough(), { isTTY: tty });
-  stdin.end();
-  await createCli(registry, {
-    ...host,
-    io: {
-      env: {},
-      stdin,
-      stdout: { write: (chunk) => void (stdout += chunk), isTTY: tty },
-      stderr: { write: (chunk) => void (stderr += chunk), isTTY: tty },
-    },
-  }).run(argv);
-  return { stdout, stderr };
+  const { io, stdout, stderr } = fakeIo({ tty });
+  await createCli(registry, { ...host, io }).run(argv);
+  return { stdout: stdout(), stderr: stderr() };
 }
 
 it("is in the CLI's --json output and not in what a person reads", async () => {

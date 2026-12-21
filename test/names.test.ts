@@ -1,6 +1,5 @@
 // Names with kebab-case segments, through every adapter: the name is the route, its segments the
 // CLI command words, and the client reaches a hyphenated segment with brackets.
-import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import * as v from "valibot";
@@ -10,6 +9,7 @@ import { createClient } from "../src/client.ts";
 import { createHttpHandler } from "../src/http.ts";
 import { createRegistry, defineOperation, type ResultOf } from "../src/index.ts";
 import { scanClientCalls } from "../src/vite.ts";
+import { fakeIo } from "./fake-io.ts";
 
 const operation = defineOperation<{ env: Map<string, string> }>();
 
@@ -61,21 +61,13 @@ const client = createClient<typeof registry>({
 
 describe("kebab-case names", () => {
   it("keep the hyphen in CLI command words and flag names come from the input unchanged", async () => {
-    let stdout = "";
-    const cli = createCli(registry, {
-      context: () => ({ app }),
-      io: {
-        env: {},
-        stdin: Object.assign(new PassThrough(), { isTTY: false }).end(),
-        stdout: { write: (chunk: string) => void (stdout += chunk), isTTY: false },
-        stderr: { write: () => {}, isTTY: false },
-      },
-    });
+    const { io, stdout } = fakeIo({ tty: false });
+    const cli = createCli(registry, { context: () => ({ app }), io });
     expect(cli.surface().map((entry) => entry.id)).toEqual(["app-env set", "queue jobs-retry"]);
     expect(await cli.run(["app-env", "set", "--key", "TOKEN", "--value", "x", "--dry-run"])).toBe(
       0,
     );
-    expect(JSON.parse(stdout)).toMatchObject({ ok: true, operation: "app-env.set" });
+    expect(JSON.parse(stdout())).toMatchObject({ ok: true, operation: "app-env.set" });
     expect(app.env.get("TOKEN")).toBe("x");
   });
 

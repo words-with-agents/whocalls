@@ -1,6 +1,5 @@
 // The definition fields that shape how one interface presents an operation: cli.format,
 // cli.default, mcp.format, longRunning and openWorld, and the tool a hand-written server builds.
-import { PassThrough } from "node:stream";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import * as v from "valibot";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -13,6 +12,7 @@ import {
   type Operation,
 } from "../src/index.ts";
 import { createMcpServer, toolHints, toolOf, type McpTool } from "../src/mcp.ts";
+import { fakeIo } from "./fake-io.ts";
 
 const operation = defineOperation<{ jobs: string[] }>();
 const empty = toStandardJsonSchema(v.object({}));
@@ -80,26 +80,15 @@ const registry = createRegistry(operations, {
 const ctx = { caller: "mcp", app: { jobs: ["build"] } };
 
 function cli(tty = false) {
-  let stdout = "";
-  let stderr = "";
-  const stdin = Object.assign(new PassThrough(), { isTTY: tty });
-  stdin.end();
+  const { io, stdout, stderr } = fakeIo({ tty });
   const app = { jobs: ["build", "deploy"] };
-  const options = {
-    context: () => ({ app }),
-    io: {
-      env: {},
-      stdin,
-      stdout: { write: (chunk: string) => void (stdout += chunk), isTTY: tty },
-      stderr: { write: (chunk: string) => void (stderr += chunk), isTTY: tty },
-    },
-  };
+  const options = { context: () => ({ app }), io };
   const instance = createCli(registry, options);
   return {
     options,
     run: (...argv: string[]) => instance.run(argv),
-    stdout: () => stdout,
-    stderr: () => stderr,
+    stdout,
+    stderr,
     surface: () => instance.surface(),
   };
 }
@@ -260,20 +249,14 @@ describe("a cli.format that throws", () => {
       },
     });
     const jobs = createRegistry([list], { name: "jobs", version: "1.0.0", callers: ["cli"] });
-    let printed = "";
-    const stream = { write: (chunk: string) => void (printed += chunk), isTTY: false };
+    const { io, stdout: printed } = fakeIo({ tty: false });
     const broken = createCli(jobs, {
       context: () => ({ app: undefined }),
-      io: {
-        env: {},
-        stdin: Object.assign(new PassThrough(), { isTTY: false }).end(),
-        stdout: stream,
-        stderr: stream,
-      },
+      io: { ...io, stderr: io.stdout },
     });
     expect(await broken.run(["jobs", "list", "--format", "text"])).toBe(1);
-    expect(printed).toContain("WHOCALLS_HOST_FAILED");
-    expect(printed).not.toContain("sk-123");
+    expect(printed()).toContain("WHOCALLS_HOST_FAILED");
+    expect(printed()).not.toContain("sk-123");
   });
 });
 
