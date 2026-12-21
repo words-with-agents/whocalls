@@ -559,6 +559,22 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
     ].join("\n");
   }
 
+  function mcpHelp(): string {
+    return [
+      `${tool} mcp: Serves the operations over MCP on stdio.`,
+      "",
+      `Usage: ${tool} mcp [flags]`,
+      "",
+      "Serves the operations over MCP on stdio.",
+      "",
+      "Flags:",
+      ...helpLine([
+        ["--help", "Show this help."],
+        ["--version", "Print the version."],
+      ]),
+    ].join("\n");
+  }
+
   async function execute(
     argv: string[],
     out: Out<Record<string, unknown>>,
@@ -807,6 +823,31 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
       });
       try {
         if (mcp && words.join(" ") === "mcp") {
+          const { values, positionals } = parseFlags(args, {
+            help: { type: "boolean" },
+            version: { type: "boolean" },
+            json: { type: "boolean" },
+            format: { type: "string" },
+            color: { type: "boolean" },
+            quiet: { type: "boolean" },
+            verbose: { type: "boolean" },
+            "non-interactive": { type: "boolean" },
+            "no-input": { type: "boolean" },
+          });
+          if (values.version === true) {
+            out.write(version);
+            return out.end();
+          }
+          if (values.help === true) {
+            out.write(mcpHelp());
+            return out.end();
+          }
+          if (positionals.length > 0) {
+            throw usageError(
+              `mcp takes no positional arguments, and got ${positionals.length}.`,
+              `Run \`${tool} mcp --help\`.`,
+            );
+          }
           await mcp.stdio();
           return 0;
         }

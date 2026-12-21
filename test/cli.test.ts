@@ -539,6 +539,38 @@ describe("mcp", () => {
     expect(cli.surface().some(({ id }) => id === "mcp")).toBe(false);
   });
 
+  it("prints help and version for mcp instead of starting stdio", async () => {
+    const stdio = vi.fn(async () => undefined);
+    const help = harness({ tty: true, options: { mcp: { stdio } } });
+    expect(await help.run("mcp", "--help")).toBe(0);
+    expect(help.stdout()).toContain("flags mcp: Serves the operations over MCP on stdio.");
+    expect(help.stdout()).toContain("Usage: flags mcp [flags]");
+    expect(stdio).not.toHaveBeenCalled();
+
+    const leadingHelp = harness({ tty: true, options: { mcp: { stdio } } });
+    expect(await leadingHelp.run("--help", "mcp")).toBe(0);
+    expect(leadingHelp.stdout()).toContain("flags mcp: Serves the operations over MCP on stdio.");
+    expect(stdio).not.toHaveBeenCalled();
+
+    const ver = harness({ tty: true, options: { mcp: { stdio } } });
+    expect(await ver.run("mcp", "--version")).toBe(0);
+    expect(ver.stdout()).toContain("1.2.3");
+    expect(stdio).not.toHaveBeenCalled();
+  });
+
+  it("rejects unknown flags and positional arguments on mcp instead of starting stdio", async () => {
+    const stdio = vi.fn(async () => undefined);
+    const badFlag = harness({ tty: true, options: { mcp: { stdio } } });
+    expect(await badFlag.run("mcp", "--port", "3000")).toBe(2);
+    expect(badFlag.stderr()).toContain("Unknown option '--port'");
+    expect(stdio).not.toHaveBeenCalled();
+
+    const extraArg = harness({ tty: true, options: { mcp: { stdio } } });
+    expect(await extraArg.run("mcp", "status")).toBe(2);
+    expect(extraArg.stderr()).toContain("mcp takes no positional arguments");
+    expect(stdio).not.toHaveBeenCalled();
+  });
+
   it("is not a command without an MCP server", async () => {
     const cli = harness();
     expect(await cli.run("mcp")).toBe(2);
