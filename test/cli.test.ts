@@ -953,11 +953,27 @@ describe("a CLI inside a bigger one", () => {
     [["apps", "list", "--json"], true],
     [["teams"], true],
     [["--url", "https://a.example", "teams", "list"], true],
+    [["--format", "json", "teams", "list"], true],
+    [["--no-color", "teams", "list"], true],
     [["deploy"], false],
     [["--help"], false],
     [[], false],
   ])("matches %j: %s", (argv, matches) => {
     expect(cli().matches(argv)).toBe(matches);
+  });
+
+  it("runs a command when global string flags or --no-color appear before the command words", async () => {
+    const withFormat = cli();
+    expect(await withFormat.run(["--format", "json", "teams", "list"])).toBe(0);
+    expect(JSON.parse(withFormat.stdout()).output).toEqual({ name: "teams.list" });
+
+    const withColor = cli();
+    expect(await withColor.run(["--no-color", "apps", "list"])).toBe(0);
+    expect(JSON.parse(withColor.stdout()).output).toEqual({ name: "apps.list" });
+
+    const unknownAfterFormat = cli();
+    expect(await unknownAfterFormat.run(["--format", "json", "deploy"])).toBe(2);
+    expect(JSON.parse(unknownAfterFormat.stdout()).failure.why).toBe("deploy is not a command.");
   });
 
   it.each([

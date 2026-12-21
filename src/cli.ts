@@ -407,12 +407,14 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
   /** Flags that may come before the command words, where no input flag can take their name. */
   const switches = new Set([
     ...GLOBAL_BOOLEANS,
+    "color",
     ...Object.keys(hostFlags).filter((name) => hostFlags[name]?.type === "boolean"),
   ]);
+  const globalStrings = new Set(GLOBAL_STRINGS);
 
   /**
    * Splits a command line into the command words, the host flags before their end, and the rest.
-   * Before the end of the command words only host flags and global switches are read.
+   * Before the end of the command words only host flags and global flags are read.
    */
   function split(argv: string[]) {
     const lead: number[] = [];
@@ -425,12 +427,16 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
         lead.push(i);
         continue;
       }
+      if (!arg.startsWith("--")) break;
       const name = arg.slice(2).split("=")[0]!;
       // `--no-input` is a switch of its own; any other `--no-` negates one.
       const bare = switches.has(name) ? name : name.replace(/^no-/, "");
       if (hostFlags[name]?.type === "string") {
         host.push(i);
         if (!arg.includes("=") && i + 1 < argv.length) host.push(++i);
+      } else if (globalStrings.has(name)) {
+        global.push(i);
+        if (!arg.includes("=") && i + 1 < argv.length) global.push(++i);
       } else if (switches.has(bare)) {
         (Object.hasOwn(hostFlags, bare) ? host : global).push(i);
       } else break;
