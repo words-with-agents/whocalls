@@ -146,12 +146,16 @@ export function registerRegistryAccess<App>(
   registryAccess.set(registry, access);
 }
 
+function accessFor<App>(registry: Registry<App>): RegistryAccess<App> | undefined {
+  return registryAccess.get(registry);
+}
+
 export async function partitionRegistry<App>(
   registry: Registry<App>,
   ctx: CallContext<App>,
   filter?: (op: Operation<App>) => boolean,
 ): Promise<AccessPartition<App>> {
-  const access = registryAccess.get(registry) as RegistryAccess<App> | undefined;
+  const access = accessFor(registry);
   if (access) return access.partition(ctx, filter);
   const [listed, denied] = await Promise.all([registry.list(ctx), registry.denied(ctx)]);
   if (!filter) return { listed, denied };
@@ -166,7 +170,7 @@ export async function listRegistry<App>(
   ctx: CallContext<App>,
   filter?: (op: Operation<App>) => boolean,
 ): Promise<Operation<App>[]> {
-  const access = registryAccess.get(registry) as RegistryAccess<App> | undefined;
+  const access = accessFor(registry);
   if (access) return (await access.partition(ctx, filter)).listed;
   const listed = await registry.list(ctx);
   return filter ? listed.filter(filter) : listed;
@@ -177,7 +181,7 @@ export async function deniedRegistry<App>(
   ctx: CallContext<App>,
   filter?: (op: Operation<App>) => boolean,
 ): Promise<Denied<App>[]> {
-  const access = registryAccess.get(registry) as RegistryAccess<App> | undefined;
+  const access = accessFor(registry);
   if (access) return (await access.partition(ctx, filter)).denied;
   const denied = await registry.denied(ctx);
   return filter ? denied.filter(({ operation }) => filter(operation)) : denied;
@@ -189,10 +193,12 @@ export async function checkRegistryAccess<App>(
   op: Operation<App>,
   filter?: (candidate: Operation<App>) => boolean,
 ): Promise<Verdict | undefined> {
-  const access = registryAccess.get(registry) as RegistryAccess<App> | undefined;
+  const access = accessFor(registry);
   if (access?.check) return access.check(ctx, op);
-  const { listed, denied } = await partitionRegistry(registry, ctx, filter);
+  const partition = await access?.partition(ctx, filter);
+  const listed = partition?.listed ?? (await listRegistry(registry, ctx, filter));
   if (listed.some((candidate) => candidate.name === op.name)) return true;
+  const denied = partition?.denied ?? (await deniedRegistry(registry, ctx, filter));
   const hit = denied.find(({ operation }) => operation.name === op.name);
   return hit ? { needs: hit.needs } : undefined;
 }

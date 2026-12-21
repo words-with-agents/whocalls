@@ -950,6 +950,20 @@ describe("hints and caching", () => {
     expect(resultOf(body)).toMatchObject({ ttlMs: 0, cacheScope: "private" });
   });
 
+  it("describes a listed catalog operation even when a custom registry cannot load denials", async () => {
+    const { server } = setup(
+      { app: createApp("operator") },
+      {
+        ...registry,
+        async denied() {
+          throw new Error("denials unavailable");
+        },
+      },
+    );
+    const result = await call(server, "describe_operation", { name: "flags.export" });
+    expect(result.isError).toBeUndefined();
+  });
+
   it("checks only the requested catalog operation in describe_operation", async () => {
     let allowCalls = 0;
     const counted = createRegistry([...operations, addNote, pinNote], {

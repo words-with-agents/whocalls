@@ -70,7 +70,7 @@ export function createHttpHandler<App>(
 ): HttpHandler {
   const base = (options.base ?? "/operations").replace(/\/$/, "");
   const maxBytes = options.maxBytes ?? 1024 * 1024;
-  const entries = new Map<Operation<App>, HttpManifestOperation>();
+  const entries = new WeakMap<Operation<App>, HttpManifestOperation>();
   const entryOf = (op: Operation<App>) => {
     let entry = entries.get(op);
     if (entry === undefined) {
