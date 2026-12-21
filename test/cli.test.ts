@@ -1,4 +1,3 @@
-import { PassThrough } from "node:stream";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import * as v from "valibot";
 import { mkdtemp, writeFile } from "node:fs/promises";
@@ -16,6 +15,7 @@ import {
   type Operation,
   type Registry,
 } from "../src/index.ts";
+import { fakeIo, type FakeIoOptions } from "./fake-io.ts";
 import { createApp, type App } from "./example/app.ts";
 import { operations, registry } from "./example/registry.ts";
 
@@ -29,38 +29,22 @@ interface Harness {
 /** A terminal has every stream on a TTY; a script or a pipe has none. */
 function harness({
   tty = false,
-  env = {},
+  env,
   stdin = "",
   role = "operator",
   context = (app) => ({ app, user: { id: "u1" } }),
   flags = registry,
   options = {},
-}: {
-  tty?: boolean;
-  env?: Record<string, string>;
-  /** What a person types, or what a pipe sends. */
-  stdin?: string;
+}: FakeIoOptions & {
   role?: App["role"];
   context?: (app: App) => HostContext<App>;
   flags?: Registry<App>;
   options?: Omit<CliOptions<App>, "context">;
 } = {}): Harness {
   const app = createApp(role);
-  let stdout = "";
-  let stderr = "";
-  const input = Object.assign(new PassThrough(), { isTTY: tty });
-  input.end(stdin);
-  const cli = createCli(flags, {
-    ...options,
-    context: () => context(app),
-    io: {
-      env,
-      stdin: input,
-      stdout: { write: (chunk) => void (stdout += chunk), isTTY: tty },
-      stderr: { write: (chunk) => void (stderr += chunk), isTTY: tty },
-    },
-  });
-  return { run: (...argv) => cli.run(argv), stdout: () => stdout, stderr: () => stderr, app };
+  const { io, stdout, stderr } = fakeIo({ tty, stdin, env });
+  const cli = createCli(flags, { ...options, context: () => context(app), io });
+  return { run: (...argv) => cli.run(argv), stdout, stderr, app };
 }
 
 const agent = { AI_AGENT: "claude-code" };
@@ -137,22 +121,12 @@ describe("flags from the input schema", () => {
   });
 
   async function run(...argv: string[]) {
-    let stdout = "";
-    const stdin = Object.assign(new PassThrough(), { isTTY: false });
-    stdin.end('{"text":"from stdin","count":1}');
-    const cli = createCli(echo, {
-      context: () => ({ app: null }),
-      io: {
-        env: {},
-        stdin,
-        stdout: { write: (chunk) => void (stdout += chunk) },
-        stderr: { write: () => undefined },
-      },
-    });
+    const { io, stdout } = fakeIo({ stdin: '{"text":"from stdin","count":1}' });
+    const cli = createCli(echo, { context: () => ({ app: null }), io });
     const code = await cli.run(argv);
     return {
       code,
-      body: JSON.parse(stdout) as { ok: boolean; output?: unknown; failure?: { why: string } },
+      body: JSON.parse(stdout()) as { ok: boolean; output?: unknown; failure?: { why: string } },
     };
   }
 
@@ -255,18 +229,9 @@ function echo(
   const echoes = createRegistry([operation], { name: "t", version: "1.0.0", callers: ["cli"] });
   /** On a terminal the CLI prints text; in a pipe stdout is the Result. */
   const cli = async (tty: boolean, argv: string[]) => {
-    let stdout = "";
-    const code = await createCli(echoes, {
-      ...extra,
-      context: () => ({ app: null }),
-      io: {
-        env: {},
-        stdin: Object.assign(new PassThrough(), { isTTY: tty }).end(),
-        stdout: { write: (chunk) => void (stdout += chunk), isTTY: tty },
-        stderr: { write: () => undefined, isTTY: tty },
-      },
-    }).run(argv);
-    return { code, stdout };
+    const { io, stdout } = fakeIo({ tty });
+    const command = createCli(echoes, { ...extra, context: () => ({ app: null }), io });
+    return { code: await command.run(argv), stdout: stdout() };
   };
   const run = async (...argv: string[]) => {
     const { code, stdout } = await cli(false, argv);
@@ -349,6 +314,8 @@ describe("flags from unions and nulls", () => {
 });
 
 describe("running commands", () => {
+  const checkoutInStaging = ["--environment", "staging", "--flag", "checkout"];
+
   it("prints a read for a person, and the Result as JSON in a pipe", async () => {
     const cli = harness({ tty: true });
     expect(await cli.run("flags", "find", "--query", "dark")).toBe(0);
@@ -367,51 +334,19 @@ describe("running commands", () => {
 
   it("shows what a write changed", async () => {
     const cli = harness({ tty: true });
-    expect(
-      await cli.run(
-        "flags",
-        "set",
-        "--environment",
-        "staging",
-        "--flag",
-        "checkout",
-        "--state",
-        "off",
-      ),
-    ).toBe(0);
+    expect(await cli.run("flags", "set", ...checkoutInStaging, "--state", "off")).toBe(0);
     expect(cli.stdout()).toContain("checkout is now off in staging.");
     expect(cli.stdout()).toContain("changed: yes");
     expect(cli.app.store.notices).toEqual(["checkout is off in staging."]);
 
     const again = harness({ tty: true });
-    await again.run(
-      "flags",
-      "set",
-      "--environment",
-      "staging",
-      "--flag",
-      "checkout",
-      "--state",
-      "on",
-    );
+    await again.run("flags", "set", ...checkoutInStaging, "--state", "on");
     expect(again.stdout()).toContain("changed: no");
   });
 
   it("prints --json on a terminal too, and it parses", async () => {
     const cli = harness({ tty: true });
-    expect(
-      await cli.run(
-        "flags",
-        "set",
-        "--json",
-        "--environment",
-        "staging",
-        "--flag",
-        "checkout",
-        "--state",
-        "off",
-      ),
-    ).toBe(0);
+    expect(await cli.run("flags", "set", "--json", ...checkoutInStaging, "--state", "off")).toBe(0);
     expect(JSON.parse(cli.stdout())).toMatchObject({
       ok: true,
       operation: "flags.set",
@@ -422,7 +357,7 @@ describe("running commands", () => {
 
   it("fails with exit code 2 and the issues on invalid input", async () => {
     const cli = harness();
-    expect(await cli.run("flags", "set", "--environment", "staging", "--flag", "checkout")).toBe(2);
+    expect(await cli.run("flags", "set", ...checkoutInStaging)).toBe(2);
     expect(JSON.parse(cli.stdout())).toMatchObject({
       ok: false,
       changed: "no",
@@ -441,18 +376,7 @@ describe("running commands", () => {
 
   it("reports a refusal by the registry", async () => {
     const cli = harness({ role: "viewer" });
-    expect(
-      await cli.run(
-        "flags",
-        "set",
-        "--environment",
-        "staging",
-        "--flag",
-        "checkout",
-        "--state",
-        "off",
-      ),
-    ).toBe(1);
+    expect(await cli.run("flags", "set", ...checkoutInStaging, "--state", "off")).toBe(1);
     expect(JSON.parse(cli.stdout()).failure).toMatchObject({ code: "WHOCALLS_NOT_ALLOWED" });
   });
 
@@ -461,8 +385,7 @@ describe("running commands", () => {
     ["flags", "set", "--read-only"],
   ])("refuses writes in read-only mode and still reads: %j", async (...command) => {
     const refused = harness();
-    const set = ["--environment", "staging", "--flag", "checkout", "--state", "off"];
-    expect(await refused.run(...command, ...set)).toBe(1);
+    expect(await refused.run(...command, ...checkoutInStaging, "--state", "off")).toBe(1);
     expect(JSON.parse(refused.stdout()).failure.code).toBe("WHOCALLS_READ_ONLY");
     expect(refused.app.store.flags[0]?.state).toBe("on");
     const read = harness();
@@ -804,22 +727,16 @@ describe("host flags", () => {
   } as const;
 
   async function run(tty: boolean, ...argv: string[]) {
-    let stdout = "";
-    let stderr = "";
+    const { io, stdout, stderr } = fakeIo({ tty });
     const cli = createCli(hosted, {
       flags,
       context: (values) => {
         expectTypeOf(values).toEqualTypeOf<{ url?: string; staging?: boolean }>();
         return { app: values };
       },
-      io: {
-        env: {},
-        stdin: Object.assign(new PassThrough(), { isTTY: tty }).end(),
-        stdout: { write: (chunk) => void (stdout += chunk), isTTY: tty },
-        stderr: { write: (chunk) => void (stderr += chunk), isTTY: tty },
-      },
+      io,
     });
-    return { code: await cli.run(argv), stdout, stderr };
+    return { code: await cli.run(argv), stdout: stdout(), stderr: stderr() };
   }
   const output = async (...argv: string[]) => JSON.parse((await run(false, ...argv)).stdout).output;
 
@@ -919,17 +836,9 @@ describe("--timeout", () => {
   );
 
   async function run(...argv: string[]) {
-    let stdout = "";
-    const code = await createCli(slow, {
-      context: () => ({ app: null }),
-      io: {
-        env: {},
-        stdin: Object.assign(new PassThrough(), { isTTY: false }).end(),
-        stdout: { write: (chunk) => void (stdout += chunk) },
-        stderr: { write: () => undefined },
-      },
-    }).run(argv);
-    return { code, body: JSON.parse(stdout) };
+    const { io, stdout } = fakeIo();
+    const code = await createCli(slow, { context: () => ({ app: null }), io }).run(argv);
+    return { code, body: JSON.parse(stdout()) };
   }
 
   it("stops the call earlier than the registry's limit, with an honest changed", async () => {
@@ -1028,19 +937,14 @@ describe("a CLI inside a bigger one", () => {
     { name: "t", version: "1.0.0", callers: ["cli"] },
   );
   const cli = (tty = false) => {
-    let stdout = "";
+    const { io, stdout } = fakeIo({ tty });
     const created = createCli(account, {
       flags: { url: { type: "string", description: "The app." } },
       groups: { apps: "Manage the apps.", teams: "Manage the teams." },
       context: () => ({ app: null }),
-      io: {
-        env: {},
-        stdin: Object.assign(new PassThrough(), { isTTY: tty }).end(),
-        stdout: { write: (chunk) => void (stdout += chunk), isTTY: tty },
-        stderr: { write: () => undefined, isTTY: tty },
-      },
+      io,
     });
-    return Object.assign(created, { stdout: () => stdout });
+    return Object.assign(created, { stdout });
   };
 
   it.each([

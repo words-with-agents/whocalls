@@ -3,7 +3,6 @@
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { createCli } from "whocalls/cli";
 import {
@@ -18,6 +17,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import * as v from "valibot";
 import { createApp, registry, type App } from "./readme/registry.ts";
+import { fakeIo } from "./fake-io.ts";
 
 const root = join(import.meta.dirname, "..");
 const readme = readFileSync(join(root, "README.md"), "utf8");
@@ -62,19 +62,6 @@ const plain = (value: unknown): unknown =>
   JSON.parse(
     JSON.stringify(value instanceof Map ? Object.fromEntries(value) : value, withoutDuration),
   );
-
-const fakeIo = () => {
-  let stdout = "";
-  return {
-    io: {
-      env: {},
-      stdin: Object.assign(new PassThrough(), { isTTY: false }).end(),
-      stdout: { write: (chunk: string) => void (stdout += chunk), isTTY: false },
-      stderr: { write: () => {}, isTTY: false },
-    },
-    stdout: () => stdout,
-  };
-};
 
 describe("README examples", () => {
   const all = blocks();
@@ -126,7 +113,7 @@ describe("README examples", () => {
 
   it("cli.find is what `acme flags find --query dark` prints through a pipe", async () => {
     const { cli } = await import("./readme/cli.ts");
-    const { io, stdout } = fakeIo();
+    const { io, stdout } = fakeIo({ tty: false });
     // The README's cli, with captured streams.
     const { createApp: app } = await import("./readme/registry.ts");
     const piped = createCli(registry, {
@@ -145,7 +132,7 @@ describe("README examples", () => {
     expect(cli.matches(["deploy"])).toBe(false);
     const { createApp: app } = await import("./readme/registry.ts");
     const seen: unknown[] = [];
-    const { io } = fakeIo();
+    const { io } = fakeIo({ tty: false });
     const piped = createCli(registry, {
       flags: { staging: { type: "boolean", description: "Call the staging app." } },
       context: (flags) => {
@@ -208,7 +195,7 @@ describe("README claims", () => {
       fetch,
     );
     const run = async (...args: string[]) => {
-      const { io, stdout } = fakeIo();
+      const { io, stdout } = fakeIo({ tty: false });
       const cli = createCli(acme, {
         context: () => ({ app: undefined, user: { id: "maxi" } }),
         io,
@@ -286,11 +273,11 @@ describe("README claims", () => {
 
   it("an approval is never in the input and a person's --yes approves, an agent's does not", async () => {
     const run = async (env: Record<string, string>, args: string[]) => {
-      const { io, stdout } = fakeIo();
+      const { io, stdout } = fakeIo({ tty: false, env });
       const app = createApp();
       const cli = createCli(registry, {
         context: () => ({ app, user: { id: "maxi" } }),
-        io: { ...io, env },
+        io,
       });
       const code = await cli.run(args);
       // An agent reads text, not the Result as JSON.
@@ -380,7 +367,7 @@ describe("README table of failure codes", () => {
       return response.status;
     };
     const exit = async (reg: typeof registry | typeof hostile, args: string[], ctx = context) => {
-      const { io } = fakeIo();
+      const { io } = fakeIo({ tty: false });
       return createCli(reg as typeof registry, { context: ctx, io }).run(args);
     };
     const set = { environment: "staging", flag: "checkout", state: "off" };
