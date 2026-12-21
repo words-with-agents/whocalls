@@ -535,4 +535,15 @@ describe("what a request may not decide", () => {
     expect(refused.status).toBe(500);
     expect(failureOf(await result(refused)).code).toBe("WHOCALLS_HOST_FAILED");
   });
+
+  it("evaluates allow once per served operation when building GET <base>", async () => {
+    const allow = vi.fn(() => true as const);
+    const counted = createRegistry(operations, { ...registry.options, allow });
+    const app = createApp("operator");
+    const handler = createHttpHandler(counted, { context: () => ({ app, user: { id: "u1" } }) });
+    const response = await handler.fetch(new Request(url("/operations")));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as HttpManifest;
+    expect(allow).toHaveBeenCalledTimes(body.operations.length + body.denied.length);
+  });
 });

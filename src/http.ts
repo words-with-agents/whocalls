@@ -13,7 +13,7 @@ import {
 import type { SurfaceEntry } from "./check.ts";
 import type { HttpManifest, HttpManifestOperation } from "./interfaces.ts";
 import type { Caller, Failure, Operation, Result } from "./operation.ts";
-import type { Registry } from "./registry.ts";
+import { partitionRegistry, type Registry } from "./registry.ts";
 
 export { CALLER_HEADER };
 
@@ -70,6 +70,15 @@ export function createHttpHandler<App>(
 ): HttpHandler {
   const base = (options.base ?? "/operations").replace(/\/$/, "");
   const maxBytes = options.maxBytes ?? 1024 * 1024;
+  const entries = new Map<Operation<App>, HttpManifestOperation>();
+  const entryOf = (op: Operation<App>) => {
+    let entry = entries.get(op);
+    if (entry === undefined) {
+      entry = manifestEntry(op);
+      entries.set(op, entry);
+    }
+    return entry;
+  };
 
   const respond = (result: Result, status: number, headers?: Record<string, string>) =>
     Response.json(result, { status, headers });
@@ -91,18 +100,16 @@ export function createHttpHandler<App>(
   }
 
   async function manifest(request: Request): Promise<Response> {
-    const found = await hostStep("", async () => {
-      const ctx = await contextOf(request);
-      return Promise.all([registry.list(ctx), registry.denied(ctx)]);
-    });
+    const found = await hostStep("", async () =>
+      partitionRegistry(registry, await contextOf(request)),
+    );
     if (found instanceof HostFailure)
       return respond(found.result, failureStatus("WHOCALLS_HOST_FAILED"));
-    const [listed, denied] = found;
     const body: HttpManifest = {
       name: registry.options.name,
       version: registry.options.version,
-      operations: listed.map(manifestEntry),
-      denied: denied.map(({ operation, needs }) => ({ ...manifestEntry(operation), needs })),
+      operations: found.listed.map(entryOf),
+      denied: found.denied.map(({ operation, needs }) => ({ ...entryOf(operation), needs })),
     };
     return Response.json(body);
   }

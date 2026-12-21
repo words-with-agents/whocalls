@@ -3,7 +3,14 @@
 import { READ_ONLY_HEADER, refusal, resultOf } from "./adapter.ts";
 import type { HttpManifest, HttpManifestOperation } from "./interfaces.ts";
 import type { CallContext, Caller, Failure, Operation, Result } from "./operation.ts";
-import { closest, exclusionOf, hashInput, type Denied, type Registry } from "./registry.ts";
+import {
+  closest,
+  exclusionOf,
+  hashInput,
+  registerRegistryAccess,
+  type Denied,
+  type Registry,
+} from "./registry.ts";
 
 type RemoteHeaders = Headers | Record<string, string>;
 
@@ -145,7 +152,20 @@ export function createRemoteRegistry<App = undefined>(
     }
   }
 
-  return {
+  async function partition(ctx: CallContext<App>, filter?: (op: Operation<App>) => boolean) {
+    const manifest = await manifestFor(ctx);
+    const listed: Operation<App>[] = [];
+    for (const { op } of served(manifest.operations, ctx.caller)) {
+      if (!filter || filter(op)) listed.push(op);
+    }
+    const denied: Denied<App>[] = [];
+    for (const { entry, op } of served(manifest.denied, ctx.caller)) {
+      if (!filter || filter(op)) denied.push({ operation: op, needs: entry.needs });
+    }
+    return { listed, denied };
+  }
+
+  const registry: Registry<App> = {
     operations,
     options: {
       name: options.manifest.name,
@@ -155,16 +175,15 @@ export function createRemoteRegistry<App = undefined>(
     // The remote validates and answers the output the manifest promised; the operations here are untyped stubs.
     call: call,
     async list(ctx) {
-      return served((await manifestFor(ctx)).operations, ctx.caller).map(({ op }) => op);
+      return (await partition(ctx)).listed;
     },
     async denied(ctx): Promise<Denied<App>[]> {
-      return served((await manifestFor(ctx)).denied, ctx.caller).map(({ entry, op }) => ({
-        operation: op,
-        needs: entry.needs,
-      }));
+      return (await partition(ctx)).denied;
     },
     get: (name) => byName.get(name),
   };
+  registerRegistryAccess(registry, { partition });
+  return registry;
 }
 
 /** An operation the adapters can serve: the remote's definition, with an input that passes everything to the remote. */

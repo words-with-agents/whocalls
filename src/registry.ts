@@ -124,6 +124,79 @@ type AppOf<Ops extends readonly Operation[]> = Ops[number] extends {
   ? App
   : never;
 
+export interface AccessPartition<App = unknown> {
+  listed: Operation<App>[];
+  denied: Denied<App>[];
+}
+
+export interface RegistryAccess<App = unknown> {
+  partition(
+    ctx: CallContext<App>,
+    filter?: (op: Operation<App>) => boolean,
+  ): Promise<AccessPartition<App>>;
+  check?(ctx: CallContext<App>, op: Operation<App>): Promise<Verdict | undefined>;
+}
+
+const registryAccess = new WeakMap<Registry<never>, RegistryAccess<never>>();
+
+export function registerRegistryAccess<App>(
+  registry: Registry<App>,
+  access: RegistryAccess<App>,
+): void {
+  registryAccess.set(registry, access);
+}
+
+export async function partitionRegistry<App>(
+  registry: Registry<App>,
+  ctx: CallContext<App>,
+  filter?: (op: Operation<App>) => boolean,
+): Promise<AccessPartition<App>> {
+  const access = registryAccess.get(registry) as RegistryAccess<App> | undefined;
+  if (access) return access.partition(ctx, filter);
+  const [listed, denied] = await Promise.all([registry.list(ctx), registry.denied(ctx)]);
+  if (!filter) return { listed, denied };
+  return {
+    listed: listed.filter(filter),
+    denied: denied.filter(({ operation }) => filter(operation)),
+  };
+}
+
+export async function listRegistry<App>(
+  registry: Registry<App>,
+  ctx: CallContext<App>,
+  filter?: (op: Operation<App>) => boolean,
+): Promise<Operation<App>[]> {
+  const access = registryAccess.get(registry) as RegistryAccess<App> | undefined;
+  if (access) return (await access.partition(ctx, filter)).listed;
+  const listed = await registry.list(ctx);
+  return filter ? listed.filter(filter) : listed;
+}
+
+export async function deniedRegistry<App>(
+  registry: Registry<App>,
+  ctx: CallContext<App>,
+  filter?: (op: Operation<App>) => boolean,
+): Promise<Denied<App>[]> {
+  const access = registryAccess.get(registry) as RegistryAccess<App> | undefined;
+  if (access) return (await access.partition(ctx, filter)).denied;
+  const denied = await registry.denied(ctx);
+  return filter ? denied.filter(({ operation }) => filter(operation)) : denied;
+}
+
+export async function checkRegistryAccess<App>(
+  registry: Registry<App>,
+  ctx: CallContext<App>,
+  op: Operation<App>,
+  filter?: (candidate: Operation<App>) => boolean,
+): Promise<Verdict | undefined> {
+  const access = registryAccess.get(registry) as RegistryAccess<App> | undefined;
+  if (access?.check) return access.check(ctx, op);
+  const { listed, denied } = await partitionRegistry(registry, ctx, filter);
+  if (listed.some((candidate) => candidate.name === op.name)) return true;
+  const hit = denied.find(({ operation }) => operation.name === op.name);
+  return hit ? { needs: hit.needs } : undefined;
+}
+
 export function createRegistry<const Ops extends readonly Operation[]>(
   operations: Ops,
   options: RegistryOptions<AppOf<Ops>>,
@@ -333,36 +406,64 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     };
   }
 
+  function verdictOf(ctx: CallContext<App>, op: Operation<App>): Promise<Verdict> {
+    if (ctx.readOnly && op.kind !== "read" && !op.readOnlyWhen) {
+      return Promise.resolve({ needs: "a session that can write" });
+    }
+    return allowed(ctx, op);
+  }
+
   /** Each operation served to `ctx.caller`, with whether it may be called without input. */
-  async function verdicts(ctx: CallContext<App>): Promise<[Operation<App>, Verdict][]> {
-    const served = [...byName.values()].filter((op) => exclusionOf(op, ctx.caller) === undefined);
+  async function verdicts(
+    ctx: CallContext<App>,
+    filter?: (op: Operation<App>) => boolean,
+  ): Promise<[Operation<App>, Verdict][]> {
+    const served: Operation<App>[] = [];
+    for (const op of operations) {
+      if (exclusionOf(op, ctx.caller) === undefined && (!filter || filter(op))) {
+        served.push(op);
+      }
+    }
     // Side by side: an async `allow` may look permissions up once per operation.
     return Promise.all(
-      served.map(async (op): Promise<[Operation<App>, Verdict]> => {
-        if (ctx.readOnly && op.kind !== "read" && !op.readOnlyWhen) {
-          return [op, { needs: "a session that can write" }];
-        }
-        return [op, await allowed(ctx, op)];
-      }),
+      served.map(async (op): Promise<[Operation<App>, Verdict]> => [op, await verdictOf(ctx, op)]),
     );
   }
 
-  return {
+  async function partition(
+    ctx: CallContext<App>,
+    filter?: (op: Operation<App>) => boolean,
+  ): Promise<AccessPartition<App>> {
+    const listed: Operation<App>[] = [];
+    const denied: Denied<App>[] = [];
+    for (const [op, verdict] of await verdicts(ctx, filter)) {
+      if (verdict === true) listed.push(op);
+      else denied.push({ operation: op, needs: verdict.needs });
+    }
+    return { listed, denied };
+  }
+
+  async function check(ctx: CallContext<App>, op: Operation<App>): Promise<Verdict | undefined> {
+    if (exclusionOf(op, ctx.caller) !== undefined) return undefined;
+    return verdictOf(ctx, op);
+  }
+
+  const registry: Registry<App, Ops> = {
     operations,
     options,
     // The pipeline validates the input the overload types, so its result is the typed one.
     call: ((name: string, input: unknown, ctx: CallContext<App>) =>
       call(name, input, ctx)) as Registry<App, Ops>["call"],
     async list(ctx) {
-      return (await verdicts(ctx)).flatMap(([op, verdict]) => (verdict === true ? [op] : []));
+      return (await partition(ctx)).listed;
     },
     async denied(ctx) {
-      return (await verdicts(ctx)).flatMap(([operation, verdict]) =>
-        verdict === true ? [] : [{ operation, needs: verdict.needs }],
-      );
+      return (await partition(ctx)).denied;
     },
-    get: (name) => operations.find((op) => op.name === name),
+    get: (name) => byName.get(name),
   };
+  registerRegistryAccess(registry, { partition, check });
+  return registry;
 }
 
 /** Why `caller` cannot call `op` directly, or `undefined` when it can. */

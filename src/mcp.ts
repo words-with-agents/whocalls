@@ -20,7 +20,7 @@ import {
   type Operation,
   type Result,
 } from "./operation.ts";
-import type { Registry } from "./registry.ts";
+import { checkRegistryAccess, deniedRegistry, listRegistry, type Registry } from "./registry.ts";
 
 export type { McpTool, McpToolAnnotations } from "./interfaces.ts";
 export { toolHints } from "./interfaces.ts";
@@ -112,7 +112,10 @@ export function createMcpServer<App>(
       inputSchemaOf(op);
     }
   }
-  const catalog = registry.operations.filter((op) => op.mcp && "catalog" in op.mcp);
+  const isCatalog = (op: Operation<App>) => Boolean(op.mcp && "catalog" in op.mcp);
+  const hasMcpEntry = (op: Operation<App>) => Boolean(op.mcp && !("via" in op.mcp));
+  const catalog = registry.operations.filter(isCatalog);
+  const catalogByName = new Map<string, Operation<App>>(catalog.map((op) => [op.name, op]));
   const catalogTools = new Set<string>(
     catalog.length === 0
       ? []
@@ -131,14 +134,13 @@ export function createMcpServer<App>(
    * permission from a missing feature.
    */
   async function instructionsFor(request: Request | undefined): Promise<{ instructions?: string }> {
-    const denied = (await registry.denied(await contextOf(request))).flatMap(
-      ({ operation, needs }) => {
-        const entry = operation.mcp;
-        if (!entry || "via" in entry) return [];
-        const name = "tool" in entry ? entry.tool : `${operation.name} (catalog)`;
-        return [`- ${name}: needs ${needs}.`];
-      },
-    );
+    const deniedEntries = await deniedRegistry(registry, await contextOf(request), hasMcpEntry);
+    const denied = deniedEntries.flatMap(({ operation, needs }) => {
+      const entry = operation.mcp;
+      if (!entry || "via" in entry) return [];
+      const name = "tool" in entry ? entry.tool : `${operation.name} (catalog)`;
+      return [`- ${name}: needs ${needs}.`];
+    });
     const parts = [
       ...(options.instructions === undefined ? [] : [options.instructions]),
       ...(denied.length > 0 ? [`Not listed for this session:\n${denied.join("\n")}`] : []),
@@ -290,43 +292,41 @@ export function createMcpServer<App>(
 
     const target = args.name;
     if (typeof target !== "string") return invalidArgument(name, "", "name", "a string");
-    const found = (await listedCatalog(ctx)).find((candidate) => candidate.name === target);
+    const candidate = catalogByName.get(target);
+    const verdict = candidate
+      ? await checkRegistryAccess(registry, ctx, candidate, isCatalog)
+      : undefined;
+    const deniedResult = () =>
+      verdict && verdict !== true
+        ? refusal(target, {
+            code: "WHOCALLS_NOT_ALLOWED",
+            why: `${target} is a catalog operation this caller may not use.`,
+            fix: `It needs ${verdict.needs}.`,
+            needs: verdict.needs,
+          })
+        : notInCatalog(target);
     if (name === CATALOG_TOOLS.describe) {
-      if (!found) return answer(await notListed(target, ctx), approval);
-      const { kind, summary } = found;
+      if (!candidate || verdict !== true) return answer(deniedResult(), approval);
+      const { kind, summary } = candidate;
       return data({
         name: target,
         kind,
         summary,
-        description: descriptionOf(found),
-        inputSchema: inputSchemaOf(found),
-        ...outputSchema(found),
+        description: descriptionOf(candidate),
+        inputSchema: inputSchemaOf(candidate),
+        ...outputSchema(candidate),
       });
     }
 
     const input = args.input ?? {};
     if (!isRecord(input)) return invalidArgument(name, target, "input", "an object");
-    if (!found) return answer(await notListed(target, ctx), approval);
+    if (!candidate || verdict !== true) return answer(deniedResult(), approval);
     const readOnly = name === CATALOG_TOOLS.runRead || ctx.readOnly;
-    return answer(await registry.call(target, input, { ...ctx, readOnly }), approval, found);
-  }
-
-  /** Why a name is not a catalog operation this caller can use: what it needs, when it is one. */
-  async function notListed(name: string, ctx: CallContext<App>): Promise<Result> {
-    const denied = (await registry.denied(ctx)).find(
-      ({ operation }) => operation.name === name && operation.mcp && "catalog" in operation.mcp,
-    );
-    if (!denied) return notInCatalog(name);
-    return refusal(name, {
-      code: "WHOCALLS_NOT_ALLOWED",
-      why: `${name} is a catalog operation this caller may not use.`,
-      fix: `It needs ${denied.needs}.`,
-      needs: denied.needs,
-    });
+    return answer(await registry.call(target, input, { ...ctx, readOnly }), approval, candidate);
   }
 
   async function listedCatalog(ctx: CallContext<App>): Promise<Operation<App>[]> {
-    return (await registry.list(ctx)).filter((op) => op.mcp && "catalog" in op.mcp);
+    return listRegistry(registry, ctx, isCatalog);
   }
 
   async function respond(
@@ -531,14 +531,32 @@ export function createMcpServer<App>(
         void reply.finally(() => pending.delete(reply));
       };
       const decoder = new TextDecoder();
-      let buffer = "";
+      const chunks: string[] = [];
       for await (const bytes of input) {
-        buffer += decoder.decode(bytes, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        lines.forEach(receive);
+        const text = decoder.decode(bytes, { stream: true });
+        if (!text) continue;
+        let nl = text.indexOf("\n");
+        if (nl === -1) {
+          chunks.push(text);
+          continue;
+        }
+        if (chunks.length > 0) {
+          chunks.push(text.slice(0, nl));
+          receive(chunks.join(""));
+          chunks.length = 0;
+        } else {
+          receive(text.slice(0, nl));
+        }
+        let start = nl + 1;
+        for (nl = text.indexOf("\n", start); nl !== -1; nl = text.indexOf("\n", start)) {
+          receive(text.slice(start, nl));
+          start = nl + 1;
+        }
+        if (start < text.length) chunks.push(text.slice(start));
       }
-      receive(buffer);
+      const tail = decoder.decode();
+      if (tail) chunks.push(tail);
+      if (chunks.length > 0) receive(chunks.join(""));
       await Promise.all(pending);
       await writer.close();
     },
