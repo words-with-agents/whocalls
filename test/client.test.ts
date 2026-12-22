@@ -145,6 +145,12 @@ describe("a call's signal and an answer that is not a Result", () => {
       403,
       403,
     ],
+    [
+      "a failure for a different operation",
+      '{"ok":false,"operation":"flags.set","changed":"no","durationMs":1,"failure":{"code":"NOT_FOUND","why":"No such flag."}}',
+      404,
+      404,
+    ],
     ["a refusal without a failure", '{"ok":false,"code":"NOT_FOUND"}', 404, 404],
   ])("returns a failure for %s", async (_what, body, answered, status) => {
     const client = createClient<typeof registry>({
