@@ -781,11 +781,12 @@ function inputSchemaOf(op: Operation<never>): McpTool["inputSchema"] {
   return schema as McpTool["inputSchema"];
 }
 
-// The one Node import: loaded only when stdio runs without streams, so fetch stays web-platform only.
+// Loaded only when stdio runs without streams; a non-literal specifier keeps node:* out of browser and Worker bundles.
 async function processStdio(): Promise<McpStdio> {
+  const load = <T>(specifier: string): Promise<T> => import(/* @vite-ignore */ specifier);
   const [{ Readable, Writable }, { default: process }] = await Promise.all([
-    import("node:stream"),
-    import("node:process"),
+    load<typeof import("node:stream")>("node:stream"),
+    load<{ default: typeof import("node:process") }>("node:process"),
   ]);
   return { input: Readable.toWeb(process.stdin), output: Writable.toWeb(process.stdout) };
 }

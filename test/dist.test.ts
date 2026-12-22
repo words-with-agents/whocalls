@@ -1,10 +1,11 @@
 // Loads the built package by its own name, as a consumer would, so it needs `pnpm build` first.
-import { execFile } from "node:child_process";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { execFile, spawnSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { build as viteBuild } from "vite-plus";
 import { describe, expect, it } from "vite-plus/test";
 import packageJson from "../package.json" with { type: "json" };
 
@@ -89,5 +90,61 @@ export const registry = createRegistry([ping], { name: "net", version: "1.0.0", 
       code: "WHOCALLS_TYPESCRIPT_SYNTAX",
       message: `${withEnum} or a module it imports: TypeScript enum is not supported in strip-only mode.`,
     });
+  });
+
+  it.each([
+    "dist/index.mjs",
+    "dist/mcp.mjs",
+    "dist/http.mjs",
+    "dist/client.mjs",
+    "dist/remote.mjs",
+  ])("bundles %s for browser and Worker runtimes without node: imports", async (entry) => {
+    const dir = await mkdtemp(join(tmpdir(), "whocalls-web-"));
+    try {
+      const entryFile = join(dir, "entry.mjs");
+      await writeFile(entryFile, `export * from ${JSON.stringify(join(process.cwd(), entry))};\n`);
+      const built = await viteBuild({
+        root: dir,
+        logLevel: "silent",
+        build: {
+          write: false,
+          minify: false,
+          lib: { entry: entryFile, formats: ["es"], fileName: "bundle" },
+        },
+      });
+      const outputs = (Array.isArray(built) ? built : [built]).flatMap((item) =>
+        "output" in item ? item.output : [],
+      );
+      const chunks = outputs.filter((item) => item.type === "chunk");
+      expect(chunks.map((chunk) => chunk.fileName)).toEqual(["bundle.mjs"]);
+      expect(chunks.flatMap((chunk) => [...chunk.imports, ...chunk.dynamicImports])).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("serves MCP over Node process stdin and stdout when stdio() receives no streams", () => {
+    const indexUrl = pathToFileURL(join(process.cwd(), "dist/index.mjs")).href;
+    const mcpUrl = pathToFileURL(join(process.cwd(), "dist/mcp.mjs")).href;
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { createRegistry, defineOperation } from ${JSON.stringify(indexUrl)};
+import { createMcpServer } from ${JSON.stringify(mcpUrl)};
+const input = { "~standard": { version: 1, vendor: "test", validate: (value) => ({ value }), jsonSchema: { input: () => ({ type: "object" }), output: () => ({ type: "object" }) } } };
+const ping = defineOperation()({ name: "net.ping", kind: "read", description: "Pings.", input, run: () => "pong", mcp: { tool: "ping", title: "Ping" } });
+const registry = createRegistry([ping], { name: "net", version: "1.0.0", callers: ["mcp"] });
+const server = createMcpServer(registry, { context: () => ({ app: {}, actor: { id: "u1" } }) });
+await server.stdio();`,
+      ],
+      {
+        input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`,
+        encoding: "utf8",
+      },
+    );
+    expect(child.status).toBe(0);
+    expect(JSON.parse(child.stdout.trim())).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
   });
 });
