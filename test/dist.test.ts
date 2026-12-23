@@ -61,6 +61,23 @@ export const registry = createRegistry([ping], { name: "net", version: "1.0.0", 
     expect(JSON.parse(stdout).answer).toContain("| net.ping  | net ping | ping ");
     const version = await promisify(execFile)("node", ["dist/bin.mjs", "--version"]);
     expect(version.stdout).toContain(packageJson.version);
+
+    const sideEffect = join(dir, "side-effect.mjs");
+    const marker = join(dir, "loaded");
+    await writeFile(
+      sideEffect,
+      `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "ran");`,
+    );
+    const badFormat = spawnSync(
+      process.execPath,
+      ["dist/bin.mjs", sideEffect, "--format", "yaml"],
+      {
+        encoding: "utf8",
+      },
+    );
+    expect(badFormat.status).toBe(2);
+    expect(badFormat.stderr).toContain("--format yaml is not a format");
+    await expect(rm(marker)).rejects.toThrow();
   });
 
   it("says how to run a TypeScript registry when Node cannot", async () => {

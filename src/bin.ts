@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { createOut, failure, FailureError } from "readerly";
+import { createOut, failure, FailureError, resolveProfile } from "readerly";
 import { formatMatrix } from "./matrix.ts";
 import type { Registry } from "./registry.ts";
 
@@ -62,6 +62,8 @@ function typescriptFailure(error: unknown, file: string): FailureError | undefin
 async function main(argv: string[]): Promise<number> {
   const out = createOut({ tool: "whocalls", argv });
   try {
+    // readerly keeps a bad `--format` or `--max-chars` until `end()`; reject it before importing `<module>`.
+    resolveProfile({ tool: "whocalls", argv });
     const { positionals, values } = parseArgs({
       args: argv,
       allowPositionals: true,

@@ -8,6 +8,7 @@ import {
   FailureError,
   processIo,
   readInput,
+  resolveProfile,
   type Io,
   type Out,
   type Renderer,
@@ -811,17 +812,20 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
         stderr: io.stderr,
         stdin: io.stdin,
       });
+      // A pipe reads the Result as JSON; `--format` and `--json` still choose.
+      const outArgv = detection.reader === "pipe" ? ["--json", ...args] : args;
       const out = createOut<Record<string, unknown>>({
         tool,
         ...(known ? { command: words.join(" ") } : {}),
         version,
-        // A pipe reads the Result as JSON; `--format` and `--json` still choose.
-        argv: detection.reader === "pipe" ? ["--json", ...args] : args,
+        argv: outArgv,
         io,
         detection,
         renderers: { json: jsonRenderer },
       });
       try {
+        // readerly keeps a bad `--format` or `--max-chars` until `end()`; reject it before running a handler or stdio.
+        resolveProfile({ tool, argv: outArgv, detection, env: io.env });
         if (mcp && words.join(" ") === "mcp") {
           const { values, positionals } = parseFlags(args, {
             help: { type: "boolean" },
