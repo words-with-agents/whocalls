@@ -816,7 +816,7 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
         ...(known ? { command: words.join(" ") } : {}),
         version,
         // A pipe reads the Result as JSON; `--format` and `--json` still choose.
-        argv: detection.reader === "pipe" ? [...args, "--json"] : args,
+        argv: detection.reader === "pipe" ? ["--json", ...args] : args,
         io,
         detection,
         renderers: { json: jsonRenderer },
