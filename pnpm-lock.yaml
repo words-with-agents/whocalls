@@ -180,8 +180,8 @@ catalogs:
       specifier: ^0.3.25
       version: 0.3.25
     readerly:
-      specifier: ^0.2.1
-      version: 0.2.1
+      specifier: ^0.3.0
+      version: 0.3.0
     tsdown:
       specifier: ^0.23.7
       version: 0.23.10
@@ -204,7 +204,7 @@ importers:
     dependencies:
       readerly:
         specifier: 'catalog:'
-        version: 0.2.1
+        version: 0.3.0
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -1651,8 +1651,8 @@ packages:
   react-is@17.0.2:
     resolution: {integrity: sha512-w2GsyukL62IJnlaff/nRegPQR94C/XXamvMWmSHRJ4y7Ts/4ocGRmTHvOs8PSE6pB3dWOrD/nueuU5sduBsQ4w==}
 
-  readerly@0.2.1:
-    resolution: {integrity: sha512-X/pWFdwo8qiapnDCgKw6A2NClwTjJQGn/lzZWcobIJZm+7B7s7z2JC/slefwm5rSxM5rc9WoxpVVptpYGL/oVQ==}
+  readerly@0.3.0:
+    resolution: {integrity: sha512-rGpa5Q1hJ2e8u3yow+5dsn6mS/m4ATq56tLv3qajDD6YMDZoIL+8PPGmWcbihgPRi+xvU0RkIQJ6LchgyMHNyg==}
     engines: {node: '>=22.12.0'}
 
   resolve-pkg-maps@1.0.0:
@@ -2854,7 +2854,7 @@ snapshots:
 
   react-is@17.0.2: {}
 
-  readerly@0.2.1: {}
+  readerly@0.3.0: {}
 
   resolve-pkg-maps@1.0.0: {}
 
