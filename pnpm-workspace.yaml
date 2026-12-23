@@ -9,7 +9,7 @@ catalog:
   is-mcp-ok: ^0.3.2
   knip: ^6.50.0
   publint: ^0.3.25
-  readerly: ^0.2.1
+  readerly: ^0.3.0
   tsdown: ^0.23.7
   tsrs: 0.20.1-ts7.1.0-beta
   typescript: ^7.0.2
