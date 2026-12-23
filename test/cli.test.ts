@@ -130,6 +130,12 @@ describe("flags from the input schema", () => {
     };
   }
 
+  it("keeps piped output as JSON when a positional looks like a flag", async () => {
+    const { code, body } = await run("types", "echo", "--", "--format");
+    expect(code).toBe(0);
+    expect(body).toMatchObject({ ok: true, output: { text: "--format" } });
+  });
+
   it("types each flag and fills positionals", async () => {
     const { code, body } = await run(
       "types",
