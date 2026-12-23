@@ -571,10 +571,79 @@ describe("mcp", () => {
     expect(badFlag.stderr()).toContain("Unknown option '--port'");
     expect(stdio).not.toHaveBeenCalled();
 
+    const badFormat = harness({ tty: true, options: { mcp: { stdio } } });
+    expect(await badFormat.run("mcp", "--format", "yaml")).toBe(2);
+    expect(badFormat.stderr()).toContain("--format yaml is not a format");
+    expect(stdio).not.toHaveBeenCalled();
+
     const extraArg = harness({ tty: true, options: { mcp: { stdio } } });
     expect(await extraArg.run("mcp", "status")).toBe(2);
     expect(extraArg.stderr()).toContain("mcp takes no positional arguments");
     expect(stdio).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid --format or --max-chars before calling a write handler", async () => {
+    const piped = harness();
+    expect(
+      await piped.run(
+        "flags",
+        "set",
+        "--environment",
+        "staging",
+        "--flag",
+        "checkout",
+        "--state",
+        "off",
+        "--format",
+        "yaml",
+      ),
+    ).toBe(2);
+    expect(piped.app.store.flags[0]?.state).toBe("on");
+    expect(piped.app.store.notices).toEqual([]);
+    expect(JSON.parse(piped.stdout())).toMatchObject({
+      ok: false,
+      failure: { why: expect.stringContaining("--format yaml is not a format") },
+    });
+
+    const badBudget = harness();
+    expect(
+      await badBudget.run(
+        "flags",
+        "set",
+        "--environment",
+        "staging",
+        "--flag",
+        "checkout",
+        "--state",
+        "off",
+        "--json",
+        "--max-chars",
+        "nope",
+      ),
+    ).toBe(2);
+    expect(badBudget.app.store.flags[0]?.state).toBe("on");
+    expect(JSON.parse(badBudget.stdout())).toMatchObject({
+      ok: false,
+      failure: { why: expect.stringContaining("--max-chars") },
+    });
+
+    const terminal = harness({ tty: true });
+    expect(
+      await terminal.run(
+        "--format",
+        "yaml",
+        "flags",
+        "set",
+        "--environment",
+        "staging",
+        "--flag",
+        "checkout",
+        "--state",
+        "off",
+      ),
+    ).toBe(2);
+    expect(terminal.app.store.flags[0]?.state).toBe("on");
+    expect(terminal.stderr()).toContain("--format yaml is not a format");
   });
 
   it("is not a command without an MCP server", async () => {
