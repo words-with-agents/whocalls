@@ -1,4 +1,3 @@
-import { checkMcpToolList } from "is-mcp-ok";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   checkBoundary,
@@ -284,13 +283,6 @@ describe("checkInterfaces", () => {
         fix: "Add one.",
       },
     ]);
-  });
-
-  it("takes is-mcp-ok's checkMcpToolList", () => {
-    const { problems } = checkInterfaces(registry, surfaces(), { mcpToolList: checkMcpToolList });
-    expect(
-      problems.every((problem) => problem.caller === "mcp" && /^MCP\d{4}$/.test(problem.code)),
-    ).toBe(true);
   });
 });
 

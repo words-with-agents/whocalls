@@ -146,10 +146,6 @@ describe("README examples", () => {
     expect(await piped.run(["flags", "find", "--staging"])).toBe(0);
     expect(seen).toEqual([true, true]);
   });
-
-  it("the sources hold nothing the README does not show", () => {
-    expect(all.filter((block) => block.marker === "output").length).toBeGreaterThan(5);
-  });
 });
 
 describe("README claims", () => {

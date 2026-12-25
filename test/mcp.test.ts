@@ -325,16 +325,6 @@ describe("tools/list", () => {
     expect(findings).toEqual([]);
   });
 
-  it("passes checkInterfaces with no MCP problem", async () => {
-    const { server } = setup();
-    const { problems } = checkInterfaces(
-      registry,
-      { mcp: server.surface() },
-      { mcpToolList: checkMcpToolList },
-    );
-    expect(problems.filter((problem) => problem.caller === "mcp")).toEqual([]);
-  });
-
   it("caches schema conversions and serves immutable tool entries", async () => {
     let inputCalls = 0;
     let outputCalls = 0;

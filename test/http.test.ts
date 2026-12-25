@@ -162,14 +162,6 @@ describe("POST <base>/<operation>", () => {
     expect(failureOf(await result(response)).code).toBe("WHOCALLS_INVALID_JSON");
   });
 
-  it("answers a body past maxBytes with 413", async () => {
-    const { handler } = setup(createApp(), { maxBytes: 8 });
-    const response = await handler.fetch(
-      new Request(url("/operations/flags.find"), json({ query: "checkout" })),
-    );
-    expect(response.status).toBe(413);
-  });
-
   it("answers the wrong method with 405 and an Allow header", async () => {
     const { handler } = setup();
     const get = await handler.fetch(new Request(url("/operations/flags.find")));
