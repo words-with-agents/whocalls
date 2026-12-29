@@ -857,9 +857,15 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
         }
         if (words.length > 0 && !known) {
           const asked = words.join(" ");
+          // In a shell `flags find` is the program and `find`, when the command is `flags find`.
+          const meant = names.find(
+            (name) => name.startsWith(`${tool} `) && `${tool} ${asked} `.startsWith(`${name} `),
+          );
           throw usageError(
             `${asked} is not a command.`,
-            `Did you mean ${closest(asked, names).join(", ")}?`,
+            meant
+              ? `Run \`${tool} ${meant}\`.`
+              : `Did you mean ${closest(asked, names).join(", ")}?`,
           );
         }
         const early = parseFlags(
