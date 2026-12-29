@@ -413,6 +413,16 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
   ]);
   const globalStrings = new Set(GLOBAL_STRINGS);
 
+  function commandLength(words: string[]) {
+    return Math.max(
+      0,
+      ...names
+        .map((name) => name.split(" "))
+        .filter((command) => command.every((word, i) => words[i] === word))
+        .map((command) => command.length),
+    );
+  }
+
   /**
    * Splits a command line into the command words, the host flags before their end, and the rest.
    * Before the end of the command words only host flags and global flags are read.
@@ -444,13 +454,7 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
     }
     const words = lead.map((i) => argv[i]!);
     // The longest run of words that names a command, else every word, as a group or a mistake.
-    const length = Math.max(
-      0,
-      ...names
-        .map((name) => name.split(" "))
-        .filter((command) => command.every((word, i) => words[i] === word))
-        .map((command) => command.length),
-    );
+    const length = commandLength(words);
     const used = length > 0 ? length : words.length;
     const end = used > 0 ? lead[used - 1]! : -1;
     return {
@@ -857,9 +861,14 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
         }
         if (words.length > 0 && !known) {
           const asked = words.join(" ");
+          // In a shell `flags find` is the program and `find`, when the command is `flags find`.
+          const restored = [tool, ...words];
+          const length = commandLength(restored);
           throw usageError(
             `${asked} is not a command.`,
-            `Did you mean ${closest(asked, names).join(", ")}?`,
+            length > 1
+              ? `Run \`${tool} ${restored.slice(0, length).join(" ")}\`.`
+              : `Did you mean ${closest(asked, names).join(", ")}?`,
           );
         }
         const early = parseFlags(

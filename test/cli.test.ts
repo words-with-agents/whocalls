@@ -408,6 +408,33 @@ describe("unknown commands and flags", () => {
     expect(body.failure.fix).toMatch(/^Did you mean flags set,/);
   });
 
+  it("asks for the program name when it is the group the command needs", async () => {
+    const cli = harness();
+    expect(await cli.run("find", "--state", "on")).toBe(2);
+    const body = JSON.parse(cli.stdout());
+    expect(body.failure.why).toBe("find is not a command.");
+    expect(body.failure.fix).toBe("Run `flags flags find`.");
+  });
+
+  it("suggests the longest command when the program name was dropped", async () => {
+    const operation = defineOperation<App>();
+    const flags = createRegistry(
+      ["flags.config", "flags.config.show"].map((name) =>
+        operation({
+          name,
+          kind: "read",
+          description: "Reads configuration.",
+          input: toStandardJsonSchema(v.object({})),
+          run: () => ({}),
+        }),
+      ),
+      { ...registry.options, callers: ["cli"] },
+    );
+    const cli = harness({ flags });
+    expect(await cli.run("config", "show")).toBe(2);
+    expect(JSON.parse(cli.stdout()).failure.fix).toBe("Run `flags flags config show`.");
+  });
+
   it("suggests the nearest flag", async () => {
     const cli = harness();
     expect(await cli.run("flags", "find", "--envirnment", "staging")).toBe(2);
