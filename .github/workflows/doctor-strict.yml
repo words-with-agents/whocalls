@@ -19,8 +19,8 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - name: Check changed library code
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
+          # The merge can use a newer base than the pull request event.
+          BASE=$(git rev-parse HEAD^1)
           if git diff --quiet "$BASE" HEAD -- src; then exit 0; fi
           npx --yes vite-doctor@0.9.4 src --strict --no-cache --max-warnings 0 --since "$BASE" --format text
