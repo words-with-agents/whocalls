@@ -73,6 +73,8 @@ export const registry = createRegistry([ping], { name: "net", version: "1.0.0", 
       ["dist/bin.mjs", sideEffect, "--format", "yaml"],
       {
         encoding: "utf8",
+        // An agent running the suite would get the error on stdout instead of stderr.
+        env: { ...process.env, AI_AGENT: "0" },
       },
     );
     expect(badFormat.status).toBe(2);
