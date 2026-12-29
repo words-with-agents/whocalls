@@ -206,6 +206,12 @@ function unionOf(parts: ValueShape[]): ValueShape {
 const sameShape = (a: ValueShape, b: ValueShape): boolean =>
   a.many === b.many && a.types.join() === b.types.join();
 
+function addToGroup<T>(groups: Map<string, T[]>, key: string, value: T): void {
+  const group = groups.get(key);
+  if (group) group.push(value);
+  else groups.set(key, [value]);
+}
+
 function flagSpecs(operation: Operation): FlagSpec[] {
   const schema = jsonSchemaOf(operation);
   // An input that is one of several objects gets the flags of all of them.
@@ -216,7 +222,7 @@ function flagSpecs(operation: Operation): FlagSpec[] {
     for (const [property, raw] of Object.entries(
       isRecord(object.properties) ? object.properties : {},
     )) {
-      found.set(property, [...(found.get(property) ?? []), isRecord(raw) ? raw : {}]);
+      addToGroup(found, property, isRecord(raw) ? raw : {});
     }
   }
   return [...found].map(([property, props]): FlagSpec => {
@@ -488,7 +494,7 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
     const groups = new Map<string, [string, string][]>();
     const add = (words: string[], summary: string) => {
       const group = grouped.has(words[0]) ? words[0]! : "";
-      groups.set(group, [...(groups.get(group) ?? []), [words.join(" "), summary]]);
+      addToGroup(groups, group, [words.join(" "), summary]);
     };
     for (const command of commands) {
       if (

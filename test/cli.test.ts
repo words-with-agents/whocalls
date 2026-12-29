@@ -15,6 +15,7 @@ import {
   type Operation,
   type Registry,
 } from "../src/index.ts";
+import { createMcpServer } from "../src/mcp.ts";
 import { fakeIo, type FakeIoOptions } from "./fake-io.ts";
 import { createApp, type App } from "./example/app.ts";
 import { operations, registry } from "./example/registry.ts";
@@ -60,6 +61,33 @@ describe("help", () => {
     expect(text).toMatch(/flags find +Finds flags by name and environment\./);
     expect(text).toContain("--read-only");
     expect(text).not.toContain("flags mcp");
+  });
+
+  it("keeps a large command group in tools/list order without running its operations", async () => {
+    const operation = defineOperation<App>();
+    const input = toStandardJsonSchema(v.object({}));
+    const run = vi.fn(() => ({}));
+    const commands = Array.from({ length: 1_000 }, (_, i) =>
+      operation({
+        name: `ops.get${i}`,
+        kind: "read",
+        description: `Read item ${i}.`,
+        input,
+        mcp: { tool: `get_${i}`, title: `Get ${i}` },
+        run,
+      }),
+    );
+    const flags = createRegistry(commands, { ...registry.options, callers: ["cli", "mcp"] });
+    const cli = harness({ tty: true, flags });
+    expect(await cli.run("--help")).toBe(0);
+    const names = [...cli.stdout().matchAll(/^  ops get(\d+) /gm)].map(
+      (match) => `get_${match[1]}`,
+    );
+    expect(names).toHaveLength(commands.length);
+    const server = createMcpServer(flags, { context: () => ({ app: cli.app }) });
+    const response = await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(response).toMatchObject({ result: { tools: names.map((name) => ({ name })) } });
+    expect(run).not.toHaveBeenCalled();
   });
 
   it("shows the commands under a group", async () => {
