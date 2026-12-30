@@ -795,7 +795,7 @@ export async function consoleRegistry(
 
 A surface is the static entry list an interface exposes (`surface()` builds it without running operations). A boundary is the denial layer guarding non-read handlers across adapters.
 
-Calling `checkInterfaces` compares both directions and returns `problems` and `matrix`. Passing `mcpToolList: checkMcpToolList` from [is-mcp-ok](https://github.com/words-with-agents/is-mcp-ok) adds external checks. Built-in checks still warn `MCP_UNDESCRIBED_PROPERTY` on generated tools with undescribed properties. Use `formatMatrix(registry)` from `whocalls` for Markdown, or run `npx whocalls ./src/registry.ts` (loads `registry` or default export, `--json` puts the matrix in `answer`). Loading `.ts` uses the [Node type-stripping rules](#build-a-cli) above. Otherwise the binary returns `WHOCALLS_NO_TYPESCRIPT`, or `WHOCALLS_TYPESCRIPT_SYNTAX` for enums, namespaces or parameter properties.
+Calling `checkInterfaces` compares both directions and returns `problems` and `matrix`. Passing `mcpToolList: checkMcpToolList` from [is-mcp-ok](https://github.com/words-with-agents/is-mcp-ok) adds external checks. Built-in checks still warn `MCP_UNDESCRIBED_PROPERTY` on generated tools with undescribed properties. Use `formatMatrix(registry)` from `whocalls` for Markdown, or run `npx whocalls ./src/registry.ts` (loads `registry` or default export, `--json` puts the matrix in `answer`). Loading `.ts` uses the [Node type-stripping rules](#build-a-cli) above. Otherwise the binary returns `WHOCALLS_NO_TYPESCRIPT` with the command that turns it on, or `WHOCALLS_TYPESCRIPT_SYNTAX` for enums, namespaces or parameter properties.
 
 The complete, handwritten and boundary examples yield no problems.
 
