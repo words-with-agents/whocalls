@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -30,20 +30,30 @@ function usage(message: string, fix: string): FailureError {
 }
 
 /**
- * Node's own error for a TypeScript module it cannot run, as a failure that says how to run it. Node
- * names no Node version or flag here, and a registry is often a `.ts` file next to the app.
+ * Node's own error for a module it cannot load, as a failure that says how to load it. Node names no
+ * Node version, flag or install command here, and a registry is often a `.ts` file next to the app.
  */
-function typescriptFailure(error: unknown, file: string): FailureError | undefined {
+function loadFailure(error: unknown, file: string): FailureError | undefined {
   if (!(error instanceof Error) || !("code" in error)) return undefined;
+  // Node gives the same code to a missing file, which no install brings back.
+  if (error.code === "ERR_MODULE_NOT_FOUND" && error.message.startsWith("Cannot find package ")) {
+    return new FailureError(
+      failure("config", error.message, {
+        code: error.code,
+        fix: "Install the project's dependencies.",
+      }),
+    );
+  }
   const compiled = "or point whocalls at the compiled .js module";
   if (error.code === "ERR_UNKNOWN_FILE_EXTENSION" && /"\.[cm]?ts"/.test(error.message)) {
+    const path = `${file.startsWith("-") ? "-- " : ""}'${file.replaceAll("'", "'\\''")}'`;
     return new FailureError(
       failure(
         "config",
         `Node ${process.version} cannot run TypeScript, so it cannot load ${file}.`,
         {
           code: "WHOCALLS_NO_TYPESCRIPT",
-          fix: `Use Node 22.18 or later with type stripping on (on 22.6 to 22.17, set NODE_OPTIONS=--experimental-strip-types), ${compiled}.`,
+          fix: `Run \`NODE_OPTIONS=--experimental-strip-types npx whocalls ${path}\`, use Node 22.18 or later with type stripping on, ${compiled}.`,
         },
       ),
     );
@@ -82,15 +92,27 @@ async function main(argv: string[]): Promise<number> {
       return out.end();
     }
     const [file, ...extra] = positionals;
-    if (values.help || file === undefined) {
+    if (values.help) {
       out.write(HELP);
       return out.end();
     }
+    if (file === undefined) {
+      throw usage(
+        "whocalls needs the module that exports your registry.",
+        "Pass its path, such as `npx whocalls ./src/registry.ts`, or run `npx whocalls --help`.",
+      );
+    }
     if (extra.length > 0) throw usage("whocalls takes one module.", "Run `whocalls --help`.");
 
+    if (!existsSync(file)) {
+      throw usage(
+        `${file} does not exist.`,
+        "Pass the path of the module that exports your registry, such as `npx whocalls ./src/registry.ts`.",
+      );
+    }
     const loaded: Record<string, unknown> = await import(pathToFileURL(resolve(file)).href).catch(
       (error: unknown) => {
-        throw typescriptFailure(error, file) ?? error;
+        throw loadFailure(error, file) ?? error;
       },
     );
     const registry = [loaded.registry, loaded.default].find(isRegistry);

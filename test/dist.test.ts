@@ -101,13 +101,68 @@ export const registry = createRegistry([ping], { name: "net", version: "1.0.0", 
       code: "WHOCALLS_NO_TYPESCRIPT",
       message: `Node ${process.version} cannot run TypeScript, so it cannot load ${plain}.`,
     });
-    expect(stripped.error.fix).toContain("NODE_OPTIONS=--experimental-strip-types");
+    expect(stripped.error.fix).toContain(
+      `Run \`NODE_OPTIONS=--experimental-strip-types npx whocalls '${plain}'\``,
+    );
 
     const withEnum = join(dir, "enum.ts");
     await writeFile(withEnum, "enum Kind { Read }\nexport const registry = Kind.Read;\n");
     expect((await run(withEnum)).error).toMatchObject({
       code: "WHOCALLS_TYPESCRIPT_SYNTAX",
       message: `${withEnum} or a module it imports: TypeScript enum is not supported in strip-only mode.`,
+    });
+  });
+
+  it("gives a command that runs a TypeScript registry whose name starts with a dash", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "whocalls-bin-"));
+    const bin = join(process.cwd(), "dist/bin.mjs");
+    const npx = `#!/bin/sh\nshift\nexec "${process.execPath}" "${bin}" "$@"\n`;
+    await writeFile(join(dir, "npx"), npx, { mode: 0o755 });
+    await writeFile(
+      join(dir, "-net's.ts"),
+      `import { createRegistry } from ${JSON.stringify(join(process.cwd(), "dist/index.mjs"))};
+export const registry = createRegistry([], { name: "net" as string, version: "1.0.0", description: "Network checks.", callers: ["cli"] });\n`,
+    );
+    const options = {
+      cwd: dir,
+      encoding: "utf8",
+      env: { ...process.env, AI_AGENT: "0", PATH: `${dir}:${process.env.PATH}` },
+    } as const;
+    const failed = spawnSync(
+      process.execPath,
+      ["--no-experimental-strip-types", bin, "--", "-net's.ts"],
+      options,
+    );
+    const command = /`(NODE_OPTIONS=.+?)`/.exec(failed.stderr)![1]!;
+    expect(command).toContain("npx whocalls -- ");
+    expect(spawnSync("sh", ["-c", command], options)).toMatchObject({ status: 0, stderr: "" });
+  });
+
+  it("fails with the next command when it has no module to read", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "whocalls-bin-"));
+    const run = (...args: string[]) => {
+      const { status, stdout } = spawnSync(process.execPath, ["dist/bin.mjs", ...args, "--json"], {
+        encoding: "utf8",
+      });
+      return { status, error: JSON.parse(stdout).error };
+    };
+
+    const bare = run();
+    expect(bare.status).toBe(2);
+    expect(bare.error.fix).toContain("`npx whocalls ./src/registry.ts`");
+
+    const absent = run(join(dir, "registry.ts"));
+    expect(absent.status).toBe(2);
+    expect(absent.error.message).toBe(`${join(dir, "registry.ts")} does not exist.`);
+
+    const uninstalled = join(dir, "uninstalled.mjs");
+    await writeFile(uninstalled, 'import "@acme/not-installed/schema";\n');
+    const needs = run(uninstalled);
+    expect(needs.status).toBe(1);
+    expect(needs.error).toMatchObject({
+      code: "ERR_MODULE_NOT_FOUND",
+      message: expect.stringContaining("'@acme/not-installed' imported from "),
+      fix: "Install the project's dependencies.",
     });
   });
 
