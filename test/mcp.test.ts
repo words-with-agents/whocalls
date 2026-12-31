@@ -930,8 +930,10 @@ describe("cancelling on stdio", () => {
       /** Returns once the server has read everything sent before it. */
       async settle() {
         await send({ id: "settle", method: "ping" });
-        await vi.waitFor(() => expect(answered.at(-1)?.id).toBe("settle"));
-        answered.pop();
+        // Answers come in any order, so the ping's is not always the last.
+        const pong = () => answered.findIndex(({ id }) => id === "settle");
+        await vi.waitFor(() => expect(pong()).not.toBe(-1));
+        answered.splice(pong(), 1);
       },
       async end() {
         await writer.close();
@@ -1039,7 +1041,7 @@ describe("cancelling on stdio", () => {
     await client.settle();
     expect(client.signal("first").aborted).toBe(false);
     client.calls.get("first")!.finish();
-    await vi.waitFor(() => expect(client.answered.map(({ id }) => id)).toEqual([8, 7, 1]));
+    await vi.waitFor(() => expect(client.answered.map(({ id }) => id).sort()).toEqual([1, 7, 8]));
     await client.send(cancel(1));
     await client.settle();
     expect(client.signal("first").aborted).toBe(false);
