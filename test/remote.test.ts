@@ -5,6 +5,7 @@ import { checkInterfaces } from "../src/check.ts";
 import { createCli } from "../src/cli.ts";
 import { createHttpHandler } from "../src/http.ts";
 import {
+  OperationError,
   createRegistry,
   type HostContext,
   type Operation,
@@ -393,6 +394,130 @@ describe("a remote registry", () => {
     });
   });
 
+  describe("reading what the caller may use from a remote that hangs", () => {
+    const access = '{"operations":[{"name":"jobs.import"}],"denied":[]}';
+    const never: Fetch = (_, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.throwIfAborted();
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    /** Sends `sent` of the body and nothing more. */
+    const stalled =
+      (sent: string): Fetch =>
+      async (_, init) =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              if (sent) controller.enqueue(new TextEncoder().encode(sent));
+              init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason));
+            },
+          }),
+        );
+    const catalog: HttpManifest = {
+      ...manifest,
+      operations: manifest.operations.map((entry) => ({ ...entry, mcp: { catalog: true } })),
+    };
+    const jobsOver = (fetch: Fetch, timeoutMs?: number) =>
+      createRemoteRegistry<undefined>({
+        manifest: catalog,
+        baseUrl: BASE,
+        callers: ["cli", "mcp", "http"],
+        fetch,
+        timeoutMs,
+      });
+    const why = (ms: number) => `GET ${BASE} got no complete answer within ${ms} ms.`;
+
+    it.each([
+      ["never answers", never],
+      ["stalls after the headers", stalled("")],
+      ["stalls in the body", stalled(access.slice(0, 20))],
+    ])("stops at the call limit when it %s", async (_, hang) => {
+      const fetch = vi.fn(hang);
+      const jobs = jobsOver(fetch, 10);
+      const failure = { code: "WHOCALLS_TIMEOUT", why: why(10) };
+      await expect(jobs.list(ctx)).rejects.toMatchObject({ failure });
+      await expect(jobs.denied(ctx)).rejects.toMatchObject({ failure });
+
+      const server = createMcpServer(jobs, { context: () => ({ app: undefined }) });
+      const ask = (method: string, params: Record<string, unknown>) =>
+        server.handle({ jsonrpc: "2.0", id: 1, method, params });
+      expect(await ask("tools/list", {})).toMatchObject({ error: { code: -32603 } });
+      expect(
+        await ask("initialize", { protocolVersion: "2025-11-25", capabilities: {} }),
+      ).toMatchObject({ error: { code: -32603 } });
+      // The check before a long-running call is not long itself, and the call is never sent.
+      fetch.mockClear();
+      expect(
+        await ask("tools/call", {
+          name: "run_write_operation",
+          arguments: { name: "jobs.import" },
+        }),
+      ).toMatchObject({
+        result: {
+          isError: true,
+          structuredContent: { operation: "jobs.import", changed: "no", failure },
+        },
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      const { code, stdout } = await cliOf(jobs, () => ({ app: undefined })).run([
+        "--help",
+        "--json",
+      ]);
+      expect(code).toBe(1);
+      expect(JSON.parse(stdout)).toMatchObject({ changed: "no", failure });
+
+      const handler = createHttpHandler(jobs, { context: () => ({ app: undefined }) });
+      const response = await handler.fetch(new Request(BASE));
+      expect(response.status).toBe(504);
+      expect(await response.json()).toMatchObject({ failure });
+    });
+
+    it("takes the context's timeoutMs in place of the limit, and still stops with its signal", async () => {
+      await expect(jobsOver(never).list({ ...ctx, timeoutMs: 10 })).rejects.toThrow(why(10));
+      const abort = new AbortController();
+      const listed = jobsOver(never).list({ ...ctx, signal: abort.signal });
+      const reason = new Error("The client left.");
+      abort.abort(reason);
+      await expect(listed).rejects.toBe(reason);
+    });
+
+    it("waits 30 seconds by default, for the manifest too, and leaves no timer behind", async () => {
+      vi.useFakeTimers();
+      try {
+        for (const read of [
+          (fetch: Fetch) => jobsOver(fetch).list(ctx),
+          (fetch: Fetch) => fetchManifest({ baseUrl: BASE, fetch }),
+        ]) {
+          const settled = vi.fn();
+          const hung = read(never).catch(settled);
+          await vi.advanceTimersByTimeAsync(29_999);
+          expect(settled).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          await hung;
+          expect(settled.mock.lastCall?.[0]).toMatchObject({ message: why(30_000) });
+
+          await read(async () => new Response(access));
+          expect(vi.getTimerCount()).toBe(0);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("hides the text of an OperationError that the host's own code throws", async () => {
+      const local = createRegistry(operations, {
+        ...registry.options,
+        allow: () => {
+          throw new OperationError({ code: "DB_DOWN", why: "password hunter2" });
+        },
+      });
+      const { stdout } = await cliOf(local, () => ({ app: createApp() })).run(["--help", "--json"]);
+      expect(stdout).toContain("WHOCALLS_HOST_FAILED");
+      expect(stdout).not.toContain("hunter2");
+    });
+  });
+
   it("fails as unknown when the remote cannot be reached or answers without a Result", async () => {
     const down = createRemoteRegistry({
       manifest,
@@ -604,22 +729,24 @@ describe("a remote registry", () => {
         });
         return JSON.stringify(withoutDuration(response));
       };
-      return { ask, checks, sent, denied, throwing, signal: abort.signal };
+      return { ask, checks, sent, denied, throwing, abort };
     }
 
     it("checks that operation alone, before the call and in it", async () => {
-      const { ask, checks, sent, signal } = await catalog();
+      const { ask, checks, sent, abort } = await catalog();
       expect(await ask("run_read_operation", "flags.find7")).toContain('"ok":true');
       expect(checks).toEqual(["flags.find7", "flags.find7"]);
       expect(sent.map(({ url }) => url.pathname + url.search)).toEqual([
         "/operations?view=access&operation=flags.find7",
         "/operations/flags.find7",
       ]);
-      expect(sent[0]?.signal).toBe(signal);
 
       expect(await ask("describe_operation", "flags.find7", true)).toContain("inputSchema");
       expect(checks).toEqual(["flags.find7"]);
       expect(sent.map(({ readOnly }) => readOnly)).toEqual(["1"]);
+      expect(sent[0]?.signal?.aborted).toBe(false);
+      abort.abort();
+      expect(sent[0]?.signal?.aborted).toBe(true);
     });
 
     it("gives a denied, hidden, unknown or failing operation the answer the full view gives", async () => {

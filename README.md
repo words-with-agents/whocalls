@@ -730,7 +730,7 @@ Call `createRemoteRegistry` to build a `Registry` for CLI, MCP and checks from a
 
 Remote calls check unknown names and local exclusions before posting, while the server validates, authorizes and runs the POST. The remote registry never sends `confirmedByPerson`. The example signs operation and hash with a shared key, and production proofs should bind user and expiry. Remote hashes use submitted input while server hashes use validated input, so defaults or transforms can change them.
 
-Remote `headers` run on calls and on the `GET /operations?view=access` that `list` and `denied` send, which returns only names and what denied entries need. An MCP catalog call or description adds `&operation=<name>`, so the server checks that operation alone. Calls time out after `30000` ms (except long-running calls, with context timeout winning) and return `WHOCALLS_REMOTE_FAILED` when unreachable. Transport and bad-response failures report `changed: "unknown"` for writes and `"no"` for reads.
+Remote `headers` run on calls and on the `GET /operations?view=access` that `list` and `denied` send, which returns only names and what denied entries need. An MCP catalog call or description adds `&operation=<name>`, so the server checks that operation alone. Calls and access reads each time out after `timeoutMs`, `30000` ms by default, with context timeout winning. Only a long-running call has no default limit; the access read before it does. A catalog call, CLI help or HTTP manifest whose access read runs out of time fails with `WHOCALLS_TIMEOUT` and `changed: "no"`, while `tools/list` and `initialize` answer `-32603`. `fetchManifest` always stops after `30000` ms. Unreachable calls return `WHOCALLS_REMOTE_FAILED`. Transport and bad-response failures report `changed: "unknown"` for writes and `"no"` for reads.
 
 Remote stubs omit formatters and `readOnlyWhen`, so a remote CLI may prompt before a destructive dry run. The server sees caller `http` by default, and remote read-only calls set `whocalls-read-only: 1`, which only narrows access.
 
@@ -1070,7 +1070,7 @@ Rejections before `run` report `changed: "no"`. A write that throws or times out
 | `WHOCALLS_NOT_ALLOWED`       | 403         | 1             | Permission hook refused. `needs` says what is missing.                                                               |
 | `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | Approval missing. Optional `approvalUrl` points to the approval page.                                                |
 | `WHOCALLS_CANCELLED`         | 499         | 1             | `ctx.signal` aborted before `run`. A single-use approval already checked stays used.                                 |
-| `WHOCALLS_TIMEOUT`           | 504         | 1             | The call exceeded its effective time limit.                                                                          |
+| `WHOCALLS_TIMEOUT`           | 504         | 1             | The call, or the access read before it, exceeded its time limit.                                                     |
 | `WHOCALLS_FAILED`            | 500         | 1             | Unexpected handler or `report` error hidden from callers and sent to [`onCall`](#trace-ui-calls).                    |
 | `WHOCALLS_HOST_FAILED`       | 500         | 1             | Adapter caught a throwing host hook (`context`, `allow`, `approval.check`, `unknown`, `caller`) and hid its message. |
 
