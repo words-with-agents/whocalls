@@ -1,6 +1,6 @@
 // A registry whose operations run in another process, behind `createHttpHandler`. The adapters
 // get the same contract; validation, `allow`, approval and the handlers stay on the remote side.
-import { READ_ONLY_HEADER, refusal, resultOf } from "./adapter.ts";
+import { READ_ONLY_HEADER, refusal, RemoteTimeout, resultOf } from "./adapter.ts";
 import type { HttpAccess, HttpManifest, HttpManifestOperation } from "./interfaces.ts";
 import type { CallContext, Caller, Failure, Operation, Result, Verdict } from "./operation.ts";
 import {
@@ -12,6 +12,8 @@ import {
   type Denied,
   type Registry,
 } from "./registry.ts";
+
+const DEFAULT_TIMEOUT_MS = 30_000;
 
 type RemoteHeaders = Headers | Record<string, string>;
 
@@ -40,20 +42,93 @@ export interface RemoteRegistryOptions<App> {
    * person's approval when `ctx.confirmedByPerson` is set. `confirmedByPerson` itself is never sent.
    */
   headers?(request: RemoteRequest<App>): RemoteHeaders | Promise<RemoteHeaders>;
-  /** How long a call waits for its answer. Defaults to 30 seconds; a `longRunning` operation waits as long as it takes. */
+  /**
+   * How long a call, or a read of what the caller may use, waits for its answer. Defaults to 30
+   * seconds; a call to a `longRunning` operation waits as long as it takes.
+   */
   timeoutMs?: number;
 }
 
-/** Reads `GET <base>`: the manifest `createRemoteRegistry` builds its operations from. */
+/** A `GET` of JSON that a remote going silent, before the headers or in the body, cannot hang. */
+async function readJson(options: {
+  url: string;
+  base: string;
+  fetcher: typeof globalThis.fetch;
+  headers(): RemoteHeaders | undefined | Promise<RemoteHeaders>;
+  signal?: AbortSignal;
+  timeoutMs: number;
+  /** What `timeoutMs` bounds: the whole answer, or each wait for the headers or the next chunk. */
+  bounds: "total" | "silence";
+}): Promise<unknown> {
+  // `fetcher` on its own: the global fetch rejects a call with another `this` in browsers and Workers.
+  const { base, fetcher, signal, timeoutMs } = options;
+  const timeout = new AbortController();
+  const combined = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+  combined.throwIfAborted();
+  // An injected fetch or a pending headers callback may never respond to cancellation.
+  const stopped = Promise.withResolvers<never>();
+  const stop = () => stopped.reject(combined.reason);
+  combined.addEventListener("abort", stop);
+  // Not `AbortSignal.timeout`, whose timer outlives an answer that came in time.
+  const start = () => setTimeout(() => timeout.abort(), timeoutMs);
+  let timer = start();
+  const restart = () => {
+    clearTimeout(timer);
+    timer = start();
+  };
+  async function read(): Promise<unknown> {
+    const headers = await options.headers();
+    combined.throwIfAborted();
+    const response = await fetcher(options.url, { headers, signal: combined });
+    combined.throwIfAborted();
+    if (!response.ok) throw new Error(`GET ${base} answered ${response.status}.`);
+    if (options.bounds === "silence") restart();
+    const watched = response.body?.pipeThrough(
+      new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+        transform(chunk, controller) {
+          if (options.bounds === "silence") restart();
+          controller.enqueue(chunk);
+        },
+      }),
+      { signal: combined },
+    );
+    return new Response(watched).json();
+  }
+  try {
+    return await Promise.race([read(), stopped.promise]);
+  } catch (error) {
+    if (!timeout.signal.aborted) throw error;
+    throw new RemoteTimeout({
+      code: "WHOCALLS_TIMEOUT",
+      why:
+        options.bounds === "total"
+          ? `Remote access read got no complete answer within ${timeoutMs} ms.`
+          : `Remote manifest sent nothing for ${timeoutMs} ms.`,
+      fix: "Check that the remote is up, then try again.",
+    });
+  } finally {
+    combined.removeEventListener("abort", stop);
+    clearTimeout(timer);
+  }
+}
+
+/** Reads `GET <base>`: the manifest `createRemoteRegistry` builds its operations from. It fails when 30 seconds pass with nothing received. */
 export async function fetchManifest(options: {
   baseUrl: string;
   fetch?: typeof globalThis.fetch;
   headers?: RemoteHeaders;
 }): Promise<HttpManifest> {
   const base = options.baseUrl.replace(/\/$/, "");
-  const response = await (options.fetch ?? globalThis.fetch)(base, { headers: options.headers });
-  if (!response.ok) throw new Error(`GET ${base} answered ${response.status}.`);
-  return (await response.json()) as HttpManifest;
+  // SAFETY: a 2xx from the handler this URL names is the HttpManifest it built.
+  return (await readJson({
+    url: base,
+    base,
+    fetcher: options.fetch ?? globalThis.fetch,
+    headers: () => options.headers,
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    // A manifest can be over 1 MB, so a slow link may need longer in total.
+    bounds: "silence",
+  })) as HttpManifest;
 }
 
 /**
@@ -65,7 +140,7 @@ export function createRemoteRegistry<App = undefined>(
 ): Registry<App> {
   const base = options.baseUrl.replace(/\/$/, "");
   const fetcher = options.fetch ?? globalThis.fetch;
-  const limit = options.timeoutMs ?? 30_000;
+  const limit = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   // Denied entries are operations too: another caller may be allowed them.
   const operations = [...options.manifest.operations, ...options.manifest.denied].map((entry) =>
     operationOf<App>(entry),
@@ -81,13 +156,17 @@ export function createRemoteRegistry<App = undefined>(
   async function accessFor(ctx: CallContext<App>, name?: string): Promise<HttpAccess> {
     const only = name === undefined ? "" : `&operation=${encodeURIComponent(name)}`;
     // The definitions are here already, so only the decisions travel.
-    const response = await fetcher(`${base}?view=access${only}`, {
-      headers: await headersFor({ ctx }),
-      signal: ctx.signal,
-    });
-    if (!response.ok) throw new Error(`GET ${base} answered ${response.status}.`);
     // SAFETY: a 2xx from the handler this registry was configured with is the HttpAccess it built.
-    return (await response.json()) as HttpAccess;
+    return (await readJson({
+      url: `${base}?view=access${only}`,
+      base,
+      fetcher,
+      headers: () => headersFor({ ctx }),
+      signal: ctx.signal,
+      // Before a `longRunning` call too: only its handler takes long, not this check.
+      timeoutMs: ctx.timeoutMs ?? limit,
+      bounds: "total",
+    })) as HttpAccess;
   }
 
   /** The remote's entries this caller is served here; an operation the remote added since the manifest was read has no stub. */

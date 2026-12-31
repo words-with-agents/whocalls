@@ -1,7 +1,14 @@
 // What the CLI, MCP and HTTP adapters share: the host's context, the failures an adapter makes
 // itself, and the rule for requests from a browser. The client and the remote registry share the
 // reading of an HTTP answer.
-import type { CallContext, Caller, Failure, Operation, Result } from "./operation.ts";
+import {
+  OperationError,
+  type CallContext,
+  type Caller,
+  type Failure,
+  type Operation,
+  type Result,
+} from "./operation.ts";
 
 /** What the host knows about the caller. The adapter sets `caller`, and only the CLI sets `confirmedByPerson` and `timeoutMs`. */
 export type HostContext<App = unknown> = Omit<
@@ -20,7 +27,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** A failure the adapter answers with itself, before any handler runs. */
-export function refusal(operation: string, failure: Failure): Result {
+export function refusal(operation: string, failure: Failure): Extract<Result, { ok: false }> {
   return { ok: false, operation, changed: "no", failure, durationMs: 0 };
 }
 
@@ -115,29 +122,35 @@ export function callContext<App>(
   return ctx;
 }
 
+/** A read of a remote's access or manifest that passed its limit. Its text is ours, so a caller may see it. */
+export class RemoteTimeout extends OperationError {}
+
 /** A step that ran host code, such as `context`, `allow` or `approval.check`, and threw. */
 export class HostFailure {
-  readonly result: Result;
+  readonly result: Extract<Result, { ok: false }>;
 
-  constructor(operation: string) {
-    this.result = refusal(operation, {
-      code: "WHOCALLS_HOST_FAILED",
-      why: `The host failed before ${operation || "the request"} could run: one of its own functions, such as context, allow or approval.check, threw.`,
-      fix: "This is a bug in the host, not in the call. Its error is not shown because it may hold secrets; check the host's logs.",
-    });
+  constructor(operation: string, timeout?: RemoteTimeout) {
+    this.result = refusal(
+      operation,
+      timeout?.failure ?? {
+        code: "WHOCALLS_HOST_FAILED",
+        why: `The host failed before ${operation || "the request"} could run: one of its own functions, such as context, allow or approval.check, threw.`,
+        fix: "This is a bug in the host, not in the call. Its error is not shown because it may hold secrets; check the host's logs.",
+      },
+    );
   }
 }
 
-/** Runs a step that calls host code. Any throw becomes a `HostFailure`, without its message. */
+/** Runs a step that calls host code. Any throw becomes a `HostFailure`, without its message unless it is a `RemoteTimeout`. */
 export async function hostStep<T>(
   operation: string,
   step: () => T | Promise<T>,
 ): Promise<T | HostFailure> {
   try {
     return await step();
-  } catch {
+  } catch (error) {
     // The message reaches the caller, and a host error may carry a token or a query.
-    return new HostFailure(operation);
+    return new HostFailure(operation, error instanceof RemoteTimeout ? error : undefined);
   }
 }
 
