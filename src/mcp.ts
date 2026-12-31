@@ -36,8 +36,9 @@ export interface McpServerOptions<App> {
   /** Origins a browser may call `fetch` from besides the server's own. Requests without an `Origin` header pass. */
   origins?: string[];
   /**
-   * Largest request body `fetch` reads, in bytes. Defaults to 4 MiB. It covers every operation, since
-   * the tool's name is inside the body, so an operation's `http.maxBytes` does not change it.
+   * Largest request body `fetch` reads, in bytes, for every operation, since the tool's name is
+   * inside the body. Defaults to 4 MiB, or to the largest `http.maxBytes` of the operations with a
+   * tool or in the catalog, plus 64 KiB for the message around the input, when that is more.
    */
   maxBytes?: number;
 }
@@ -111,13 +112,17 @@ export function createMcpServer<App>(
   options: McpServerOptions<App>,
 ): McpServer {
   // The limit of the official TypeScript SDK, so a client's request that fits there fits here.
-  const maxBytes = options.maxBytes ?? 4 * 1024 * 1024;
+  let defaultMaxBytes = 4 * 1024 * 1024;
   /** Tool name to operation. */
   const tools = new Map<string, Operation<App>>();
   /** Prebuilt immutable tool listing entries for operations with their own tool. */
   const toolEntries = new Map<Operation<App>, McpTool>();
   for (const op of registry.operations) {
     if (!op.mcp || "via" in op.mcp) continue;
+    // An input its HTTP route takes fits here too, inside its JSON-RPC message.
+    if (op.http?.maxBytes !== undefined) {
+      defaultMaxBytes = Math.max(defaultMaxBytes, op.http.maxBytes + 64 * 1024);
+    }
     // Converted once here too, so an input that is not an object fails at startup, not at tools/list.
     if ("tool" in op.mcp) {
       tools.set(op.mcp.tool, op);
@@ -129,6 +134,7 @@ export function createMcpServer<App>(
       inputSchemaOf(op);
     }
   }
+  const maxBytes = options.maxBytes ?? defaultMaxBytes;
   const isCatalog = (op: Operation<App>) => Boolean(op.mcp && "catalog" in op.mcp);
   const hasMcpEntry = (op: Operation<App>) => Boolean(op.mcp && !("via" in op.mcp));
   const catalog = registry.operations.filter(isCatalog);
@@ -493,7 +499,7 @@ export function createMcpServer<App>(
             413,
             failure(null, {
               code: INVALID_REQUEST,
-              message: `Invalid Request: the body is larger than ${maxBytes} bytes. Send a smaller input.`,
+              message: `Invalid Request: the body is larger than ${maxBytes} bytes. Send a smaller input. Only the server's owner can raise this limit, with the maxBytes option of createMcpServer.`,
             }),
           );
         }

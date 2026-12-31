@@ -221,6 +221,7 @@ function manifestEntry(op: Operation<never>): HttpManifestOperation {
     openWorld: op.openWorld,
     longRunning: op.longRunning,
     approval: op.approval === undefined ? undefined : true,
+    http: op.http?.maxBytes === undefined ? undefined : { maxBytes: op.http.maxBytes },
     mcp:
       mcp === undefined
         ? undefined

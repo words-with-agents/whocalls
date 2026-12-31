@@ -1,6 +1,6 @@
 // What the CLI, MCP and HTTP adapters share: the host's context, the failures an adapter makes
-// itself, the rule for requests from a browser, and the reading of a request body up to a limit. The client and the remote registry share the
-// reading of an HTTP answer.
+// itself, the rule for requests from a browser, and the reading of a request body up to a limit.
+// The client and the remote registry share the reading of an HTTP answer.
 import {
   OperationError,
   type CallContext,
@@ -171,13 +171,16 @@ export async function readBody(request: Request, maxBytes: number): Promise<stri
   if (Number(request.headers.get("content-length")) > maxBytes) return undefined;
   if (!request.body) return "";
   const decoder = new TextDecoder();
+  // A string piece costs about 32 bytes on top of its text, so tiny chunks gather here first.
+  let batch: Uint8Array | undefined;
+  let batched = 0;
   let size = 0;
   let text = "";
   const reader = request.body.getReader();
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) return text + decoder.decode();
+      if (done) return text + decoder.decode(batch?.subarray(0, batched));
       size += value.byteLength;
       if (size > maxBytes) {
         // Cancellation can wait for a request clone that the host reads after our response.
@@ -186,7 +189,18 @@ export async function readBody(request: Request, maxBytes: number): Promise<stri
         });
         return undefined;
       }
-      text += decoder.decode(value, { stream: true });
+      const tiny = value.byteLength < 64;
+      if (batch && (!tiny || batched + value.byteLength > batch.length)) {
+        text += decoder.decode(batch.subarray(0, batched), { stream: true });
+        batched = 0;
+      }
+      if (tiny) {
+        batch ??= new Uint8Array(4096);
+        batch.set(value, batched);
+        batched += value.byteLength;
+      } else {
+        text += decoder.decode(value, { stream: true });
+      }
     }
   } finally {
     reader.releaseLock();
