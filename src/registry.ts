@@ -589,12 +589,17 @@ function stopCalls(this: AbortSignal): void {
   const signals: AbortSignal[] = [this];
   for (const signal of signals) {
     for (const call of running.get(signal) ?? []) {
+      // Earlier abort listeners can start nested calls through this still-live context.
+      inherited.set(call.signal, this);
       stopped.push(call);
       signals.push(call.signal);
     }
     running.delete(signal);
   }
-  for (const call of stopped) call.abort(this.reason);
+  for (const call of stopped) {
+    inherited.delete(call.signal);
+    call.abort(this.reason);
+  }
 }
 
 class TimedOut {}

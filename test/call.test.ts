@@ -652,6 +652,27 @@ describe("running handlers", () => {
     );
   }
 
+  it("8. cancels calls started through another context during abort dispatch", async () => {
+    const controller = new AbortController();
+    let launch!: () => void;
+    let pending!: Promise<unknown>;
+    const jobs = reads({
+      "outer.run": async (outer) => {
+        outer.signal.addEventListener("abort", () => launch());
+        await outer.call("inner.run", {});
+      },
+      "inner.run": (inner) => {
+        launch = () => {
+          pending = inner.call("inner.look", {});
+        };
+        controller.abort("stopped");
+      },
+      "inner.look": ({ signal }) => signal.reason,
+    });
+    await jobs.call("outer.run", {}, { ...ctx, signal: controller.signal });
+    expect(await pending).toBe("stopped");
+  });
+
   it("8. passes the caller's abort on with its reason, to nested calls made before and after it", async () => {
     const controller = new AbortController();
     const reasons: unknown[] = [];
