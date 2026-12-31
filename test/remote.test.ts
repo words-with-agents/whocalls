@@ -425,7 +425,7 @@ describe("a remote registry", () => {
         fetch,
         timeoutMs,
       });
-    const why = (ms: number) => `GET ${BASE} got no complete answer within ${ms} ms.`;
+    const why = (ms: number) => `Remote access read got no complete answer within ${ms} ms.`;
 
     it.each([
       ["never answers", never],
@@ -504,7 +504,7 @@ describe("a remote registry", () => {
       try {
         const list = (fetch: Fetch) => jobsOver(fetch).list(ctx);
         const manifestOf = (fetch: Fetch) => fetchManifest({ baseUrl: BASE, fetch });
-        const silent = `GET ${BASE} sent nothing for 30000 ms.`;
+        const silent = `Remote manifest sent nothing for 30000 ms.`;
         for (const [read, hang, message] of [
           [list, never, why(30_000)],
           [

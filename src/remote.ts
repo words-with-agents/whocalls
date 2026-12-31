@@ -103,8 +103,8 @@ async function readJson(options: {
       code: "WHOCALLS_TIMEOUT",
       why:
         options.bounds === "total"
-          ? `GET ${base} got no complete answer within ${timeoutMs} ms.`
-          : `GET ${base} sent nothing for ${timeoutMs} ms.`,
+          ? `Remote access read got no complete answer within ${timeoutMs} ms.`
+          : `Remote manifest sent nothing for ${timeoutMs} ms.`,
       fix: "Check that the remote is up, then try again.",
     });
   } finally {
