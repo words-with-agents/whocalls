@@ -1,7 +1,7 @@
 // A registry whose operations run in another process, behind `createHttpHandler`. The adapters
 // get the same contract; validation, `allow`, approval and the handlers stay on the remote side.
 import { READ_ONLY_HEADER, refusal, resultOf } from "./adapter.ts";
-import type { HttpManifest, HttpManifestOperation } from "./interfaces.ts";
+import type { HttpAccess, HttpManifest, HttpManifestOperation } from "./interfaces.ts";
 import type { CallContext, Caller, Failure, Operation, Result } from "./operation.ts";
 import {
   closest,
@@ -17,7 +17,7 @@ type RemoteHeaders = Headers | Record<string, string>;
 /** What the `headers` function of a remote registry gets: who calls, and for a call, what it sends. */
 export interface RemoteRequest<App> {
   ctx: CallContext<App>;
-  /** Set for a call, unset when the registry reads the manifest for `list` or `denied`. */
+  /** Set for a call, unset when the registry asks what the caller may use, for `list` or `denied`. */
   call?: {
     operation: string;
     input: unknown;
@@ -77,13 +77,15 @@ export function createRemoteRegistry<App = undefined>(
     return headers;
   }
 
-  async function manifestFor(ctx: CallContext<App>): Promise<HttpManifest> {
-    const response = await fetcher(base, {
+  async function accessFor(ctx: CallContext<App>): Promise<HttpAccess> {
+    // The definitions are here already, so only the decisions travel.
+    const response = await fetcher(`${base}?view=access`, {
       headers: await headersFor({ ctx }),
       signal: ctx.signal,
     });
     if (!response.ok) throw new Error(`GET ${base} answered ${response.status}.`);
-    return (await response.json()) as HttpManifest;
+    // SAFETY: a 2xx from the handler this registry was configured with is the HttpAccess it built.
+    return (await response.json()) as HttpAccess;
   }
 
   /** The remote's entries this caller is served here; an operation the remote added since the manifest was read has no stub. */
@@ -153,13 +155,13 @@ export function createRemoteRegistry<App = undefined>(
   }
 
   async function partition(ctx: CallContext<App>, filter?: (op: Operation<App>) => boolean) {
-    const manifest = await manifestFor(ctx);
+    const access = await accessFor(ctx);
     const listed: Operation<App>[] = [];
-    for (const { op } of served(manifest.operations, ctx.caller)) {
+    for (const { op } of served(access.operations, ctx.caller)) {
       if (!filter || filter(op)) listed.push(op);
     }
     const denied: Denied<App>[] = [];
-    for (const { entry, op } of served(manifest.denied, ctx.caller)) {
+    for (const { entry, op } of served(access.denied, ctx.caller)) {
       if (!filter || filter(op)) denied.push({ operation: op, needs: entry.needs });
     }
     return { listed, denied };

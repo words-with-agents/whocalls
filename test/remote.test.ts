@@ -414,4 +414,95 @@ describe("a remote registry", () => {
     });
     await expect(locked.list(ctx)).rejects.toThrow(`GET ${BASE} answered 401.`);
   });
+
+  it("sees a permission that changed since the last request", async () => {
+    const app = createApp("viewer");
+    const flags = await remoteRegistry(app);
+    const names = async () => (await flags.list(ctx)).map((op) => op.name);
+    expect(await names()).not.toContain("flags.set");
+    expect((await flags.denied(ctx)).map(({ operation }) => operation.name)).toContain("flags.set");
+    app.role = "operator";
+    expect(await names()).toContain("flags.set");
+    expect(await flags.denied(ctx)).toEqual([]);
+    app.role = "viewer";
+    expect(await names()).not.toContain("flags.set");
+  });
+
+  it("asks for read-only access in read-only mode", async () => {
+    const flags = await remoteRegistry(createApp());
+    const readOnly = { ...ctx, readOnly: true };
+    expect((await flags.list(readOnly)).map((op) => op.name)).not.toContain("flags.set");
+    expect((await flags.denied(readOnly)).map(({ operation }) => operation.name)).toContain(
+      "flags.set",
+    );
+  });
+
+  it("does not run a catalog operation when the access request fails", async () => {
+    for (const fail of [
+      () => Promise.reject(new TypeError("fetch failed with token sk-123")),
+      async () => new Response("Unauthorized", { status: 401 }),
+    ]) {
+      const handler = remoteHost(createApp());
+      const sent: string[] = [];
+      let failing = false;
+      const flags = await remoteRegistry(createApp(), (input, init) => {
+        const request = new Request(input, init);
+        sent.push(request.method);
+        return failing ? fail() : handler.fetch(request);
+      });
+      failing = true;
+      sent.length = 0;
+      await expect(flags.list(ctx)).rejects.toThrow();
+      const server = createMcpServer(flags, { context: () => ({ app: undefined }) });
+      const response = await server.handle({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "run_read_operation", arguments: { name: "flags.export", input: {} } },
+      });
+      const text = JSON.stringify(response);
+      expect(text).toContain("WHOCALLS_HOST_FAILED");
+      expect(text).not.toContain("sk-123");
+      expect(sent).toEqual(["GET", "GET"]);
+    }
+  });
+
+  it("downloads a small fraction of a large manifest for a catalog call", async () => {
+    const many = createRegistry(
+      Array.from({ length: 300 }, (_, i) => ({
+        ...operations[0],
+        name: `flags.find${i}`,
+        mcp: { catalog: true as const },
+        cli: undefined,
+      })),
+      { name: "flags", version: "1.0.0", callers: ["mcp", "http"] },
+    );
+    const app = createApp();
+    const handler = createHttpHandler(many, { context: () => ({ app }) });
+    let bytes = 0;
+    const counted: Fetch = async (input, init) => {
+      const response = await handler.fetch(new Request(input, init));
+      bytes += (await response.clone().arrayBuffer()).byteLength;
+      return response;
+    };
+    const manifest = await fetchManifest({ baseUrl: BASE, fetch: counted });
+    const full = bytes;
+    bytes = 0;
+    const server = createMcpServer(
+      createRemoteRegistry({ manifest, baseUrl: BASE, callers: ["mcp"], fetch: counted }),
+      { context: () => ({ app: undefined }) },
+    );
+    const response = await server.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "run_read_operation",
+        arguments: { name: "flags.find7", input: { environment: "staging" } },
+      },
+    });
+    expect(response).toMatchObject({ result: { structuredContent: { ok: true } } });
+    expect(bytes).toBeGreaterThan(0);
+    expect(bytes).toBeLessThan(full / 10);
+  });
 });

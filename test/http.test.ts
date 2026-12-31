@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import { checkInterfaces, httpSurface } from "../src/check.ts";
 import { CALLER_HEADER, createHttpHandler, failureStatus, type HttpOptions } from "../src/http.ts";
-import type { HttpManifest } from "../src/interfaces.ts";
+import type { HttpAccess, HttpManifest } from "../src/interfaces.ts";
 import { createRegistry, type CallEvent, type HostContext, type Result } from "../src/index.ts";
 import { createApp, type App } from "./example/app.ts";
 import { grantKey, operations, registry } from "./example/registry.ts";
@@ -364,6 +364,29 @@ describe("GET <base>", () => {
       "flags.export",
       "cache.clear",
     ]);
+  });
+});
+
+describe("GET <base>?view=access", () => {
+  it.each([
+    ["an operator", "operator", false],
+    ["a denied viewer", "viewer", false],
+    ["a read-only operator", "operator", true],
+  ] as const)("gives %s the manifest's names and needs, and nothing else", async (_, role, ro) => {
+    const { handler } = setup(createApp(role));
+    const get = async (path: string) => {
+      const headers: Record<string, string> = ro ? { "whocalls-read-only": "1" } : {};
+      const response = await handler.fetch(new Request(url(path), { headers }));
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const full = (await get("/operations")) as HttpManifest;
+    expect(full.denied.length > 0).toBe(role === "viewer" || ro);
+    const access: HttpAccess = {
+      operations: full.operations.map(({ name }) => ({ name })),
+      denied: full.denied.map(({ name, needs }) => ({ name, needs })),
+    };
+    expect(await get("/operations?view=access")).toEqual(access);
   });
 });
 
