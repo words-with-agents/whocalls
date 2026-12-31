@@ -460,6 +460,21 @@ describe("README table of failure codes", () => {
             "off",
           ]),
         };
+      case "WHOCALLS_CANCELLED": {
+        const cancelled = () => ({ app, user: { id: "u1" }, signal: AbortSignal.abort() });
+        const handler = createHttpHandler(registry, { context: cancelled });
+        const response = await handler.fetch(
+          new Request("https://flags.example/operations/flags.find", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{}",
+          }),
+        );
+        return {
+          status: response.status,
+          exit: await exit(registry, ["flags", "find"], cancelled),
+        };
+      }
       case "WHOCALLS_TIMEOUT":
         return {
           status: await post(hostile, "jobs.slow", {}),
@@ -496,6 +511,7 @@ describe("README table of failure codes", () => {
       "WHOCALLS_READ_ONLY",
       "WHOCALLS_NOT_ALLOWED",
       "WHOCALLS_APPROVAL_REQUIRED",
+      "WHOCALLS_CANCELLED",
       "WHOCALLS_TIMEOUT",
       "WHOCALLS_FAILED",
       "WHOCALLS_HOST_FAILED",

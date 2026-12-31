@@ -324,6 +324,11 @@ export function createRegistry<const Ops extends readonly Operation[]>(
       });
     }
 
+    // A nested call still runs: a handler that was cancelled may be releasing a lock or undoing a step.
+    const cancelled = () => parent === undefined && ctx.signal?.aborted === true;
+    // Here too, so a call cancelled during `allow` does not use up a person's approval.
+    if (cancelled()) return fail("no", cancelledFailure(name));
+
     const needsApproval =
       op.approval === "person" || (typeof op.approval === "function" && op.approval(value));
     if (needsApproval && !ctx.confirmedByPerson) {
@@ -333,11 +338,14 @@ export function createRegistry<const Ops extends readonly Operation[]>(
         input: value,
         ctx,
       };
+      if (cancelled()) return fail("no", cancelledFailure(name));
       const verdict = await options.approval?.check(request);
+      if (cancelled()) return fail("no", cancelledFailure(name));
       // `OperationError` holds the rule for a host's own `status`, here as for a handler's failure.
       if (typeof verdict === "object") return fail("no", new OperationError(verdict).failure);
       if (verdict !== true) {
         const approvalUrl = await options.approval?.url?.(request);
+        if (cancelled()) return fail("no", cancelledFailure(name));
         return fail("no", {
           code: "WHOCALLS_APPROVAL_REQUIRED",
           why: `${name} needs a person's approval for this input.`,
@@ -348,6 +356,8 @@ export function createRegistry<const Ops extends readonly Operation[]>(
         });
       }
     }
+
+    if (cancelled()) return fail("no", cancelledFailure(name));
 
     const timeout = new AbortController();
     const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout.signal]) : timeout.signal;
@@ -479,6 +489,14 @@ export function createRegistry<const Ops extends readonly Operation[]>(
   };
   registerRegistryAccess(registry, { partition, check });
   return registry;
+}
+
+export function cancelledFailure(name: string): Failure {
+  return {
+    code: "WHOCALLS_CANCELLED",
+    why: `${name} was cancelled before it started.`,
+    fix: "Call again if you still want it. An approval that works once may need a person again.",
+  };
 }
 
 /** Why `caller` cannot call `op` directly, or `undefined` when it can. */

@@ -4,6 +4,7 @@ import { READ_ONLY_HEADER, refusal, resultOf } from "./adapter.ts";
 import type { HttpAccess, HttpManifest, HttpManifestOperation } from "./interfaces.ts";
 import type { CallContext, Caller, Failure, Operation, Result, Verdict } from "./operation.ts";
 import {
+  cancelledFailure,
   closest,
   exclusionOf,
   hashInput,
@@ -127,6 +128,7 @@ export function createRemoteRegistry<App = undefined>(
       call: { operation: name, input, inputHash: await hashInput(name, input) },
     });
     headers.set("content-type", "application/json");
+    if (ctx.signal?.aborted) return refusal(name, cancelledFailure(name));
     try {
       const response = await fetcher(`${base}/${name}`, {
         method: "POST",

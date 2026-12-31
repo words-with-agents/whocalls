@@ -109,7 +109,8 @@ export function callContext<App>(
   const ctx: CallContext<App> = { ...host, caller };
   delete ctx.confirmedByPerson;
   delete ctx.timeoutMs;
-  const joined = host.signal ?? signal;
+  const joined =
+    host.signal && signal ? AbortSignal.any([host.signal, signal]) : (host.signal ?? signal);
   if (joined) ctx.signal = joined;
   return ctx;
 }

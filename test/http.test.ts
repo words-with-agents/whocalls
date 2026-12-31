@@ -295,6 +295,7 @@ describe("failureStatus", () => {
   it.each([
     ["WHOCALLS_INVALID_INPUT", 400],
     ["WHOCALLS_APPROVAL_REQUIRED", 409],
+    ["WHOCALLS_CANCELLED", 499],
     ["WHOCALLS_TIMEOUT", 504],
     ["WHOCALLS_BODY_TOO_LARGE", 413],
     ["WHOCALLS_HOST_FAILED", 500],
