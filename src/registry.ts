@@ -359,28 +359,37 @@ export function createRegistry<const Ops extends readonly Operation[]>(
 
     if (cancelled()) return fail("no", cancelledFailure(name));
 
-    const timeout = new AbortController();
-    const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout.signal]) : timeout.signal;
+    const controller = new AbortController();
+    const { signal } = controller;
     // A nested call keeps its own limits: this call's timer already bounds it.
     const nested = { ...ctx, signal, timeoutMs: undefined };
     const runCtx: RunContext<App> = {
       ...nested,
       call: async (target: string | Operation<App>, nestedInput: unknown) => {
-        const result = await call(
-          typeof target === "string" ? target : target.name,
-          nestedInput,
-          nested,
-          name,
-        );
-        if (result.ok) return result.output;
-        throw new OperationError(result.failure);
+        // Permission and approval hooks may still be waiting when this handler returns.
+        const child = new AbortController();
+        follow(signal, child);
+        try {
+          const result = await call(
+            typeof target === "string" ? target : target.name,
+            nestedInput,
+            { ...nested, signal: child.signal },
+            name,
+          );
+          if (result.ok) return result.output;
+          throw new OperationError(result.failure);
+        } finally {
+          unfollow(signal, child);
+        }
       },
     };
 
     const limit = ctx.timeoutMs ?? op.timeoutMs ?? (op.longRunning ? undefined : options.timeoutMs);
     let raw: unknown;
+    const source = ctx.signal && parent === undefined ? relay(ctx.signal) : ctx.signal;
+    if (source) follow(source, controller);
     try {
-      raw = await withTimeout((async () => op.run(value, runCtx))(), limit, timeout);
+      raw = await withTimeout((async () => op.run(value, runCtx))(), limit, controller);
     } catch (error) {
       const changed = writesNothing ? "no" : "unknown";
       if (error instanceof TimedOut) {
@@ -405,6 +414,8 @@ export function createRegistry<const Ops extends readonly Operation[]>(
             ? "Check what it changed before calling again."
             : "Call again; if it fails the same way, report it.",
       });
+    } finally {
+      unfollow(source, controller);
     }
 
     const kept = raw instanceof Unchanged ? raw : undefined;
@@ -514,6 +525,83 @@ export function commandOf(op: Operation<never>): string[] {
   return op.cli?.command ?? op.name.split(".");
 }
 
+/** The running calls each signal stops. */
+const running = new WeakMap<AbortSignal, Set<AbortController>>();
+/** The signal a finished call followed, for the calls its handler left running or makes later. */
+const inherited = new WeakMap<AbortSignal, AbortSignal | null>();
+
+// A private dependent signal sees real aborts even if a caller stops event propagation.
+// Share it across calls since AbortSignal.any has no way to detach from a long-lived source.
+const relays = new WeakMap<AbortSignal, AbortSignal>();
+
+const relaySignals = new WeakSet<AbortSignal>();
+
+function relay(signal: AbortSignal): AbortSignal {
+  let shared = relays.get(signal);
+  if (!shared) {
+    shared = AbortSignal.any([signal]);
+    relays.set(signal, shared);
+    relaySignals.add(shared);
+  }
+  return shared;
+}
+
+function sourceOf(signal: AbortSignal | undefined): AbortSignal | undefined {
+  while (signal && !signal.aborted) {
+    const next = inherited.get(signal);
+    if (next === undefined) break;
+    signal = next ?? undefined;
+  }
+  return signal;
+}
+
+function follow(signal: AbortSignal, call: AbortController): void {
+  const source = sourceOf(signal);
+  if (!source) return;
+  if (source.aborted) return call.abort(source.reason);
+  let calls = running.get(source);
+  if (!calls) {
+    calls = new Set();
+    running.set(source, calls);
+    if (relaySignals.has(source)) source.addEventListener("abort", stopCalls, { once: true });
+  }
+  calls.add(call);
+}
+
+function unfollow(signal: AbortSignal | undefined, call: AbortController): void {
+  const source = sourceOf(signal);
+  const children = running.get(call.signal);
+  running.delete(call.signal);
+  if (!call.signal.aborted) inherited.set(call.signal, source ?? null);
+  if (!source) return;
+  const calls = running.get(source);
+  if (!calls?.delete(call)) return;
+  if (children) for (const child of children) calls.add(child);
+  if (!calls.size) {
+    running.delete(source);
+    if (relaySignals.has(source)) source.removeEventListener("abort", stopCalls);
+  }
+}
+
+function stopCalls(this: AbortSignal): void {
+  // Collect before aborting so deep nesting never recurses through abort listeners.
+  const stopped: AbortController[] = [];
+  const signals: AbortSignal[] = [this];
+  for (const signal of signals) {
+    for (const call of running.get(signal) ?? []) {
+      // Earlier abort listeners can start nested calls through this still-live context.
+      inherited.set(call.signal, this);
+      stopped.push(call);
+      signals.push(call.signal);
+    }
+    running.delete(signal);
+  }
+  for (const call of stopped) {
+    inherited.delete(call.signal);
+    call.abort(this.reason);
+  }
+}
+
 class TimedOut {}
 
 function withTimeout<T>(
@@ -528,6 +616,7 @@ function withTimeout<T>(
       // Reject before aborting, so a handler that throws on abort does not win the race.
       reject(new TimedOut());
       controller.abort(new DOMException(`Timed out after ${ms} ms`, "TimeoutError"));
+      stopCalls.call(controller.signal);
     }, ms);
   });
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));

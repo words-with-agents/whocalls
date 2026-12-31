@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { getEventListeners } from "node:events";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import * as v from "valibot";
 import { describe, expect, expectTypeOf, it, vi } from "vite-plus/test";
@@ -15,6 +16,7 @@ import {
   type OperationOutput,
   type Result,
   type ResultOf,
+  type RunContext,
 } from "../src/index.ts";
 import { createClient } from "../src/client.ts";
 import { createCli } from "../src/cli.ts";
@@ -629,16 +631,253 @@ describe("running handlers", () => {
     expect(result).toMatchObject({ changed: "no", failure: { code: "WHOCALLS_TIMEOUT" } });
   });
 
-  it("8. joins the caller's signal", async () => {
+  /** A registry of reads named by key, so a test can write how one handler calls another. */
+  function reads(
+    handlers: Record<string, (runCtx: RunContext) => unknown>,
+    allow?: (signal: AbortSignal | undefined, name: string) => Promise<true>,
+  ) {
+    return createRegistry(
+      Object.entries(handlers).map(([name, handler]) =>
+        defineOperation()({
+          name,
+          kind: "read",
+          summary: "Run.",
+          description: "Runs.",
+          input: toStandardJsonSchema(v.object({})),
+          allow: allow && ((context) => allow(context.signal, name)),
+          run: async (_input, runCtx) => handler(runCtx),
+        }),
+      ),
+      { name: "jobs", version: "1.0.0", callers: ["cli"] },
+    );
+  }
+
+  it("8. cancels calls started through another context during abort dispatch", async () => {
     const controller = new AbortController();
-    let seen: AbortSignal | undefined;
-    const job = single("read", (_input, runCtx) => {
-      seen = runCtx.signal;
-      return null;
+    let launch!: () => void;
+    let pending!: Promise<unknown>;
+    const jobs = reads({
+      "outer.run": async (outer) => {
+        outer.signal.addEventListener("abort", () => launch());
+        await outer.call("inner.run", {});
+      },
+      "inner.run": (inner) => {
+        launch = () => {
+          pending = inner.call("inner.look", {});
+        };
+        controller.abort("stopped");
+      },
+      "inner.look": ({ signal }) => signal.reason,
     });
-    await job.call("job.run", {}, { ...ctx, signal: controller.signal });
+    await jobs.call("outer.run", {}, { ...ctx, signal: controller.signal });
+    expect(await pending).toBe("stopped");
+  });
+
+  it("8. passes the caller's abort on with its reason, to nested calls made before and after it", async () => {
+    const controller = new AbortController();
+    const reasons: unknown[] = [];
+    let start = () => {};
+    const started = new Promise<void>((resolve) => (start = resolve));
+    const jobs = reads({
+      "outer.run": async (runCtx) => {
+        const before = runCtx.call("inner.wait", {});
+        await started;
+        controller.abort("stopped");
+        await before;
+        await runCtx.call("inner.look", {});
+        reasons.push(runCtx.signal.reason);
+      },
+      "inner.wait": ({ signal }) =>
+        new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => {
+            reasons.push(signal.reason);
+            resolve();
+          });
+          start();
+        }),
+      "inner.look": ({ signal }) => reasons.push(signal.reason),
+    });
+    await jobs.call("outer.run", {}, { ...ctx, signal: controller.signal });
+    expect(reasons).toEqual(["stopped", "stopped", "stopped"]);
+  });
+
+  it.each(["returns", "throws"])(
+    "8. lets go of a call once its handler %s, with a listener left on its signal",
+    async (end) => {
+      const controller = new AbortController();
+      const left = vi.fn();
+      const job = single("read", (_input, runCtx) => {
+        runCtx.signal.addEventListener("abort", left);
+        if (end === "throws") throw new Error("disk full");
+        return null;
+      });
+      await job.call("job.run", {}, { ...ctx, signal: controller.signal });
+      expect(getEventListeners(controller.signal, "abort")).toEqual([]);
+      controller.abort();
+      // Reaching the listener would mean that the caller's signal still holds it, and all it closes over.
+      expect(left).not.toHaveBeenCalled();
+    },
+  );
+
+  it("8. lets go of a nested call while the handler that made it runs on", async () => {
+    const controller = new AbortController();
+    const left = vi.fn();
+    const own = vi.fn();
+    const jobs = reads({
+      "outer.run": async (runCtx) => {
+        runCtx.signal.addEventListener("abort", own);
+        await runCtx.call("inner.run", {});
+        controller.abort();
+      },
+      "inner.run": ({ signal }) => signal.addEventListener("abort", left),
+    });
+    await jobs.call("outer.run", {}, { ...ctx, signal: controller.signal });
+    expect(own).toHaveBeenCalledOnce();
+    expect(left).not.toHaveBeenCalled();
+  });
+
+  it("8. still aborts nested calls that a finished handler left running or makes later", async () => {
+    const controller = new AbortController();
+    const aborted: string[] = [];
+    let started = 0;
+    let middle!: AbortSignal;
+    let callLater = () => {};
+    const wait =
+      (name: string) =>
+      ({ signal }: RunContext) =>
+        new Promise<void>((resolve) => {
+          started++;
+          signal.addEventListener("abort", () => {
+            aborted.push(name);
+            resolve();
+          });
+        });
+    const jobs = reads({
+      "outer.run": (runCtx) => runCtx.call("middle.run", {}),
+      "middle.run": async (runCtx) => {
+        middle = runCtx.signal;
+        callLater = () => void runCtx.call("inner.later", {});
+        void runCtx.call("inner.running", {});
+        await vi.waitFor(() => expect(started).toBe(1));
+      },
+      "inner.running": wait("running"),
+      "inner.later": wait("later"),
+    });
+    await jobs.call("outer.run", {}, { ...ctx, signal: controller.signal });
+    expect(getEventListeners(middle, "abort")).toEqual([]);
+    callLater();
+    await vi.waitFor(() => expect(started).toBe(2));
     controller.abort();
-    expect(seen?.aborted).toBe(true);
+    expect(aborted).toEqual(["running", "later"]);
+    expect(getEventListeners(controller.signal, "abort")).toEqual([]);
+  });
+
+  it("8. follows real cancellation even when another listener stops propagation", async () => {
+    const host = new AbortController();
+    host.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+    const jobs = reads({
+      "job.run": ({ signal }) => {
+        host.abort("shutdown");
+        return signal.reason;
+      },
+    });
+    expect(await jobs.call("job.run", {}, { ...ctx, signal: host.signal })).toMatchObject({
+      output: "shutdown",
+    });
+  });
+
+  it("8. passes a timeout to nested calls even when the handler stops propagation", async () => {
+    let child!: AbortSignal;
+    const jobs = reads({
+      "outer.run": (runCtx) => {
+        runCtx.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+        return runCtx.call("inner.wait", {});
+      },
+      "inner.wait": ({ signal }) => {
+        child = signal;
+        return new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      },
+    });
+    await jobs.call("outer.run", {}, { ...ctx, timeoutMs: 20 });
+    expect(child.reason).toMatchObject({ name: "TimeoutError" });
+  });
+
+  it("8. keeps a pending nested permission check cancellable after the parent returns", async () => {
+    const host = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let permission: AbortSignal | undefined;
+    let pending!: Promise<unknown>;
+    const jobs = reads(
+      {
+        "outer.run": async (runCtx) => {
+          pending = runCtx.call("inner.run", {});
+          await started.promise;
+        },
+        "inner.run": ({ signal }) => signal.reason,
+      },
+      async (signal, name) => {
+        if (name === "inner.run") {
+          permission = signal;
+          started.resolve();
+          await resume.promise;
+        }
+        return true as const;
+      },
+    );
+    await jobs.call("outer.run", {}, { ...ctx, signal: host.signal });
+    host.abort("shutdown");
+    resume.resolve();
+    expect(await pending).toBe("shutdown");
+    expect(permission?.reason).toBe("shutdown");
+  });
+
+  it("8. ignores synthetic abort events and still follows the caller", async () => {
+    const host = new AbortController();
+    const jobs = reads({
+      "job.run": ({ signal }) => {
+        host.signal.dispatchEvent(new Event("abort"));
+        const early = signal.aborted;
+        host.abort("shutdown");
+        return [early, signal.reason];
+      },
+    });
+    expect(await jobs.call("job.run", {}, { ...ctx, signal: host.signal })).toMatchObject({
+      output: [false, "shutdown"],
+    });
+  });
+
+  it("8. only ctx.call inherits cancellation after its parent finishes", async () => {
+    const host = new AbortController();
+    let finished!: AbortSignal;
+    const jobs = reads({
+      "outer.run": ({ signal }) => {
+        finished = signal;
+      },
+      "other.run": ({ signal }) => {
+        host.abort();
+        return signal.aborted;
+      },
+    });
+    await jobs.call("outer.run", {}, { ...ctx, signal: host.signal });
+    expect(await jobs.call("other.run", {}, { ...ctx, signal: finished })).toMatchObject({
+      output: false,
+    });
+  });
+
+  it("8. aborts calls nested thousands deep without overflowing the stack", async () => {
+    const controller = new AbortController();
+    let depth = 0;
+    let stopped = 0;
+    const jobs = reads({
+      "job.run": async (runCtx) => {
+        if (++depth < 3000) await runCtx.call("job.run", {});
+        else controller.abort();
+        if (runCtx.signal.aborted) stopped++;
+      },
+    });
+    await jobs.call("job.run", {}, { ...ctx, signal: controller.signal });
+    expect(stopped).toBe(3000);
   });
 
   it("8. a write that throws reports changed: unknown", async () => {
