@@ -669,6 +669,7 @@ class TimedOut {}
 
 /** Any thenable, since a host may return a query builder that runs when awaited. */
 function isPending<T>(answer: T | Promise<T>): answer is Promise<T> {
+  // SAFETY: optional chaining handles nullish answers and we check the unknown property before treating it as callable.
   return typeof (answer as { then?: unknown } | undefined)?.then === "function";
 }
 
