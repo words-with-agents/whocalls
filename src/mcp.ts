@@ -9,6 +9,7 @@ import {
   isRecord,
   jsonSchemaOf,
   outputSchemaOf,
+  readBody,
   refusal,
   type HostContext,
 } from "./adapter.ts";
@@ -34,6 +35,11 @@ export interface McpServerOptions<App> {
   context(request: Request | undefined): HostContext<App> | Promise<HostContext<App>>;
   /** Origins a browser may call `fetch` from besides the server's own. Requests without an `Origin` header pass. */
   origins?: string[];
+  /**
+   * Largest request body `fetch` reads, in bytes. Defaults to 4 MiB. It covers every operation, since
+   * the tool's name is inside the body, so an operation's `http.maxBytes` does not change it.
+   */
+  maxBytes?: number;
 }
 
 export interface McpStdio {
@@ -104,6 +110,8 @@ export function createMcpServer<App>(
   registry: Registry<App>,
   options: McpServerOptions<App>,
 ): McpServer {
+  // The limit of the official TypeScript SDK, so a client's request that fits there fits here.
+  const maxBytes = options.maxBytes ?? 4 * 1024 * 1024;
   /** Tool name to operation. */
   const tools = new Map<string, Operation<App>>();
   /** Prebuilt immutable tool listing entries for operations with their own tool. */
@@ -479,7 +487,17 @@ export function createMcpServer<App>(
         return new Response(null, { status: 405, headers: { allow: "POST" } });
       let message: unknown;
       try {
-        message = JSON.parse(await request.text());
+        const text = await readBody(request, maxBytes);
+        if (text === undefined) {
+          return json(
+            413,
+            failure(null, {
+              code: INVALID_REQUEST,
+              message: `Invalid Request: the body is larger than ${maxBytes} bytes. Send a smaller input.`,
+            }),
+          );
+        }
+        message = JSON.parse(text);
       } catch {
         // The body is the client's to fix; the error says so instead of throwing at the host.
         return json(
