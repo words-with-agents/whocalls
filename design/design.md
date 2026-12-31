@@ -119,7 +119,7 @@ interface RegistryOptions<App> {
   };
   /** Explains a name the registry does not have, such as an operation of a feature that is off. */
   unknown?(name: string): { why: string; fix?: string } | undefined;
-  /** Called after every call, for usage counts and audit (whoacted). Errors here are swallowed. */
+  /** Called after every call, for usage counts and audit (whoacted), in the order the calls finish. Errors here are swallowed. */
   onCall?(event: CallEvent): void | Promise<void>;
   /** The limit for an operation without its own `timeoutMs`. A `longRunning` operation has none unless it sets its own. */
   timeoutMs?: number;
@@ -146,7 +146,7 @@ type OperationInput<R, Name>;         // what a caller sends, before validation
 type OperationOutput<R, Name>;        // the handler's output
 ```
 
-`onCall` is awaited, so an audit write lands before the caller gets its result, and it receives nested calls too, with `parent` set. It is the one place an unexpected error's text goes: `error` is set on the call whose handler or `report` threw it, and not on the outer call that passes the nested failure on.
+`onCall` is awaited, so an audit write lands before the caller gets its result, and it receives nested calls too, with `parent` set. The outermost call waits for the writes of every nested call that finished before it. A nested `ctx.call` returns to its handler without waiting for its own write, so those writes can overlap, and a handler cannot count on reading them. Two cases still wait: a nested call that finds 32 of the outermost call's writes in flight, its own included, so a handler that makes 50,000 calls in turn never has more than 32 open, and a nested call that finishes after the outermost call, since nothing else would wait for it. It is the one place an unexpected error's text goes: `error` is set on the call whose handler or `report` threw it, and not on the outer call that passes the nested failure on.
 
 `createRegistry` throws an `OperationDefinitionError` naming the operation when:
 
