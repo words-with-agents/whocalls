@@ -1397,6 +1397,32 @@ describe("onCall", () => {
         await settle();
       });
 
+      it("waits for a queued timeout audit when a slot opens", async () => {
+        const { start, open, result } = held(
+          {
+            "outer.run": (ctx) =>
+              Promise.all([
+                ...Array.from({ length: 8 }, () => ctx.call("leaf.run", {})),
+                ctx.call("slow.run", {}),
+              ]),
+            "leaf.run": () => null,
+            "slow.run": () => new Promise(() => {}),
+          },
+          { "slow.run": 10 },
+        );
+        const done = start();
+        await settle();
+        await vi.advanceTimersByTimeAsync(10);
+        expect(open.at(-1)?.name).toBe("outer.run");
+        for (const write of open) write.land();
+        await settle();
+        expect(open.at(-1)?.name).toBe("slow.run");
+        expect(result()).toBeUndefined();
+        open.at(-1)!.land();
+        await done;
+        expect(failure(result()!).failure.code).toBe("WHOCALLS_TIMEOUT");
+      });
+
       it("keeps expired writes in their slots until they settle", async () => {
         const { start, open, result } = held(
           {

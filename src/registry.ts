@@ -278,7 +278,8 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     if (parent === undefined) {
       // Nobody waits after this, so a nested call the handler left running waits for its own write.
       audit.limit = 0;
-      if (audit.pending.size) await Promise.all(audit.pending);
+      // A freed slot can start a queued timeout audit while we wait.
+      while (audit.pending.size) await Promise.all(audit.pending);
     } else if (audit.active >= audit.limit) {
       await landed;
     }
@@ -570,10 +571,21 @@ function track(
 ): Promise<void> | undefined {
   const { pending, queue } = audit;
   const nested = event.parent !== undefined;
-  const landed = (async () => {
+  const queuedTimeout =
+    nested &&
+    audit.active >= MAX_AUDIT_WRITES &&
+    !event.result.ok &&
+    event.result.failure.code === "WHOCALLS_TIMEOUT";
+  const late = audit.limit === 0;
+  const landed = write();
+  async function write(): Promise<void> {
     if (nested) {
       if (audit.active < MAX_AUDIT_WRITES) audit.active++;
-      else await new Promise<void>((resolve) => queue.push(resolve));
+      else {
+        await new Promise<void>((resolve) => queue.push(resolve));
+        // Expired writes may never free a slot. Only wait once this audit starts.
+        if (queuedTimeout && !late) waitForAudit(landed, pending, deadline);
+      }
     }
     try {
       await hook(event);
@@ -586,16 +598,13 @@ function track(
         else audit.active--;
       }
     }
-  })();
-  // A timeout cannot wait behind the hung writes that caused it.
-  if (
-    nested &&
-    queue.length &&
-    !event.result.ok &&
-    event.result.failure.code === "WHOCALLS_TIMEOUT"
-  ) {
-    return;
   }
+  if (queuedTimeout) return;
+  if (!late) waitForAudit(landed, pending, deadline);
+  return landed;
+}
+
+function waitForAudit(landed: Promise<void>, pending: Set<Promise<void>>, deadline: number): void {
   const waited: Promise<void> = new Promise<void>((resolve) => {
     // `setTimeout` runs an infinite delay at once.
     const timer =
@@ -606,7 +615,6 @@ function track(
     });
   }).then(() => void pending.delete(waited));
   pending.add(waited);
-  return landed;
 }
 
 export function cancelledFailure(name: string): Failure {
