@@ -387,6 +387,55 @@ describe("GET <base>?view=access", () => {
       denied: full.denied.map(({ name, needs }) => ({ name, needs })),
     };
     expect(await get("/operations?view=access")).toEqual(access);
+    // Asked one by one, each operation gets exactly its entry of the full view, and a hidden one gets none.
+    for (const { name } of registry.operations) {
+      expect(await get(`/operations?view=access&operation=${name}`)).toEqual({
+        operations: access.operations.filter((entry) => entry.name === name),
+        denied: access.denied.filter((entry) => entry.name === name),
+      });
+    }
+  });
+
+  const accessOf = async (handler: ReturnType<typeof setup>["handler"], operation: string) => {
+    const query = new URLSearchParams({ view: "access", operation });
+    const response = await handler.fetch(
+      new Request(url(`/operations?${query.toString()}`), { headers: { [CALLER_HEADER]: "ui" } }),
+    );
+    return { status: response.status, body: await response.json() };
+  };
+
+  it("answers an operation excluded for the caller like one that does not exist", async () => {
+    const { handler } = setup();
+    const nothing = { status: 200, body: { operations: [], denied: [] } };
+    // keys.rotate is excluded for `ui`.
+    for (const name of ["keys.rotate", "keys.nope", "keys", "", "flags.set&operation=flags.find"]) {
+      expect(await accessOf(handler, name)).toEqual(nothing);
+    }
+  });
+
+  it("narrows a custom registry that has only the public methods", async () => {
+    const custom = { ...registry };
+    const handler = createHttpHandler(custom, { context: () => ({ app: createApp("viewer") }) });
+    expect((await accessOf(handler, "flags.find")).body).toEqual({
+      operations: [{ name: "flags.find" }],
+      denied: [],
+    });
+    expect((await accessOf(handler, "flags.set")).body).toEqual({
+      operations: [],
+      denied: [{ name: "flags.set", needs: "the operator role" }],
+    });
+  });
+
+  it("fails without the error's text when allow throws for the named operation", async () => {
+    const throwing = createRegistry(operations, {
+      ...registry.options,
+      allow: () => Promise.reject(new Error("db password hunter2")),
+    });
+    const handler = createHttpHandler(throwing, { context: () => ({ app: createApp() }) });
+    const { status, body } = await accessOf(handler, "flags.find");
+    expect(status).toBe(500);
+    expect(body).toMatchObject({ failure: { code: "WHOCALLS_HOST_FAILED" } });
+    expect(JSON.stringify(body)).not.toContain("hunter2");
   });
 });
 
