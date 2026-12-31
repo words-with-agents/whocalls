@@ -223,6 +223,7 @@ const MAX_AUDIT_WRITES = 8;
 /** The `onCall` writes an outermost call and its nested calls have in flight. */
 interface AuditWrites {
   pending: Set<Promise<void>>;
+  drained?: boolean;
   active: number;
   queue: (() => void)[];
   /** With this many in flight, a nested call waits for its own. */
@@ -280,6 +281,7 @@ export function createRegistry<const Ops extends readonly Operation[]>(
       audit.limit = 0;
       // A freed slot can start a queued timeout audit while we wait.
       while (audit.pending.size) await Promise.all(audit.pending);
+      audit.drained = true;
     } else if (audit.active >= audit.limit) {
       await landed;
     }
@@ -584,7 +586,7 @@ function track(
       else {
         await new Promise<void>((resolve) => queue.push(resolve));
         // Expired writes may never free a slot. Only wait once this audit starts.
-        if (queuedTimeout && !late) waitForAudit(landed, pending, deadline);
+        if (queuedTimeout && !audit.drained) waitForAudit(landed, pending, deadline);
       }
     }
     try {

@@ -1397,31 +1397,40 @@ describe("onCall", () => {
         await settle();
       });
 
-      it("waits for a queued timeout audit when a slot opens", async () => {
-        const { start, open, result } = held(
-          {
-            "outer.run": (ctx) =>
-              Promise.all([
-                ...Array.from({ length: 8 }, () => ctx.call("leaf.run", {})),
-                ctx.call("slow.run", {}),
-              ]),
-            "leaf.run": () => null,
-            "slow.run": () => new Promise(() => {}),
-          },
-          { "slow.run": 10 },
-        );
-        const done = start();
-        await settle();
-        await vi.advanceTimersByTimeAsync(10);
-        expect(open.at(-1)?.name).toBe("outer.run");
-        for (const write of open) write.land();
-        await settle();
-        expect(open.at(-1)?.name).toBe("slow.run");
-        expect(result()).toBeUndefined();
-        open.at(-1)!.land();
-        await done;
-        expect(failure(result()!).failure.code).toBe("WHOCALLS_TIMEOUT");
-      });
+      it.each([true, false])(
+        "waits for a queued timeout audit when a slot opens (outer awaits calls: %s)",
+        async (awaitCalls) => {
+          const { start, open, result } = held(
+            {
+              "outer.run": (ctx) => {
+                const calls = Promise.all([
+                  ...Array.from({ length: 8 }, () => ctx.call("leaf.run", {})),
+                  ctx.call("slow.run", {}),
+                ]);
+                if (awaitCalls) return calls;
+                // The outer handler leaves the calls running during its own audit.
+                void calls.catch(() => undefined);
+                return new Promise((resolve) => setTimeout(() => resolve(null), 1));
+              },
+              "leaf.run": () => null,
+              "slow.run": () => new Promise(() => {}),
+            },
+            { "slow.run": 10 },
+          );
+          const done = start();
+          await settle();
+          await vi.advanceTimersByTimeAsync(10);
+          expect(open.some((write) => write.name === "outer.run")).toBe(true);
+          for (const write of open) write.land();
+          await settle();
+          expect(open.at(-1)?.name).toBe("slow.run");
+          expect(result()).toBeUndefined();
+          open.at(-1)!.land();
+          await done;
+          if (awaitCalls) expect(failure(result()!).failure.code).toBe("WHOCALLS_TIMEOUT");
+          else expect(result()?.ok).toBe(true);
+        },
+      );
 
       it("keeps expired writes in their slots until they settle", async () => {
         const { start, open, result } = held(
