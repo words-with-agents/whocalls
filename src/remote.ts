@@ -84,6 +84,7 @@ export function createRemoteRegistry<App = undefined>(
       signal: ctx.signal,
     });
     if (!response.ok) throw new Error(`GET ${base} answered ${response.status}.`);
+    // SAFETY: a 2xx from the handler this registry was configured with is the HttpAccess it built.
     return (await response.json()) as HttpAccess;
   }
 
