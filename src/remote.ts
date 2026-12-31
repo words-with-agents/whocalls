@@ -1,6 +1,6 @@
 // A registry whose operations run in another process, behind `createHttpHandler`. The adapters
 // get the same contract; validation, `allow`, approval and the handlers stay on the remote side.
-import { READ_ONLY_HEADER, refusal, RemoteTimeout, resultOf } from "./adapter.ts";
+import { READ_ONLY_HEADER, refusal, ReadTimeout, resultOf } from "./adapter.ts";
 import type { HttpAccess, HttpManifest, HttpManifestOperation } from "./interfaces.ts";
 import type { CallContext, Caller, Failure, Operation, Result, Verdict } from "./operation.ts";
 import {
@@ -98,7 +98,7 @@ async function readJson(options: {
     return await Promise.race([read(), stopped.promise]);
   } catch (error) {
     if (!timeout.signal.aborted) throw error;
-    throw new RemoteTimeout({
+    throw new ReadTimeout({
       code: "WHOCALLS_TIMEOUT",
       why:
         options.bounds === "total"
