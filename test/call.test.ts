@@ -1053,6 +1053,151 @@ describe("onCall", () => {
     });
     expect(success(await audited.call("flags.find", {}, operator())).ok).toBe(true);
   });
+
+  describe("with writes the test lands by hand", () => {
+    type Handler = (runCtx: RunContext<null>) => unknown;
+
+    /** Reads named by key. Each audit write stays open until the test lands it. */
+    function held(handlers: Record<string, Handler>) {
+      const operation = defineOperation<null>();
+      const finished: string[] = [];
+      const open: { name: string; land(): void; fail(): void }[] = [];
+      const jobs = createRegistry(
+        Object.entries(handlers).map(([name, handler]) =>
+          operation({
+            name,
+            kind: "read",
+            summary: "Run.",
+            description: "Runs.",
+            input: toStandardJsonSchema(v.object({})),
+            run: async (_input, runCtx) => handler(runCtx),
+          }),
+        ),
+        {
+          name: "jobs",
+          version: "1.0.0",
+          callers: ["cli"],
+          onCall: ({ result }) => {
+            finished.push(result.operation);
+            return new Promise<void>((resolve, reject) => {
+              open.push({
+                name: result.operation,
+                land: resolve,
+                fail: () => reject(new Error("audit down")),
+              });
+            });
+          },
+        },
+      );
+      let result: Result | undefined;
+      const start = async (extra: Partial<CallContext<null>> = {}) => {
+        result = await jobs.call("outer.run", {}, { caller: "cli", app: null, ...extra });
+      };
+      return { start, finished, open, result: () => result };
+    }
+    // A macrotask runs after every pending microtask, so what has not happened by then is waiting.
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+    it("returns nested calls at once, and the outermost after every write at any depth", async () => {
+      const { start, finished, open, result } = held({
+        "outer.run": async (runCtx) => {
+          await runCtx.call("middle.run", {});
+          await runCtx.call("leaf.run", {});
+        },
+        "middle.run": (runCtx) => runCtx.call("leaf.run", {}),
+        "leaf.run": () => null,
+      });
+      const done = start();
+      await settle();
+      expect(finished).toEqual(["leaf.run", "middle.run", "leaf.run", "outer.run"]);
+      for (const write of open.toReversed()) {
+        expect(result()).toBeUndefined();
+        write.land();
+        await settle();
+      }
+      await done;
+      expect(result()?.ok).toBe(true);
+    });
+
+    it.each<[string, Handler, string]>([
+      [
+        "throws",
+        () => {
+          throw new Error("broken");
+        },
+        "WHOCALLS_FAILED",
+      ],
+      ["times out", () => new Promise(() => {}), "WHOCALLS_TIMEOUT"],
+      ["is cancelled", ({ signal }) => signal.throwIfAborted(), "WHOCALLS_FAILED"],
+    ])("waits for nested writes when the outer call %s, though one fails", async (_, end, code) => {
+      const controller = new AbortController();
+      const ended = Promise.withResolvers<void>();
+      const { start, open, result } = held({
+        "outer.run": async (runCtx) => {
+          await runCtx.call("leaf.run", {});
+          controller.abort();
+          ended.resolve();
+          return end(runCtx);
+        },
+        "leaf.run": () => null,
+      });
+      const done = start({ signal: controller.signal, timeoutMs: 5 });
+      await ended.promise;
+      await vi.waitFor(() => expect(open).toHaveLength(2));
+      open[1]!.land();
+      await settle();
+      expect(result()).toBeUndefined();
+      open[0]!.fail();
+      await done;
+      expect(failure(result()!).failure.code).toBe(code);
+    });
+
+    it("keeps at most 32 writes open for a handler that calls in turn", async () => {
+      let returned = 0;
+      const { start, open, result } = held({
+        "outer.run": async (runCtx) => {
+          for (; returned < 100; returned++) await runCtx.call("leaf.run", {});
+        },
+        "leaf.run": () => null,
+      });
+      const done = start();
+      await settle();
+      expect([returned, open.length]).toEqual([31, 32]);
+      let most = 0;
+      while (open.length) {
+        most = Math.max(most, open.length);
+        for (const write of open.splice(0)) write.land();
+        await settle();
+      }
+      await done;
+      expect([returned, most, result()?.ok]).toEqual([100, 32, true]);
+    });
+
+    it("does not wait for a nested call left running, which then waits for its own write", async () => {
+      const gate = Promise.withResolvers<void>();
+      let returned = false;
+      const { start, finished, open, result } = held({
+        "outer.run": (runCtx) => {
+          void runCtx.call("late.run", {}).then(() => (returned = true));
+          return null;
+        },
+        "late.run": () => gate.promise,
+      });
+      const done = start();
+      await settle();
+      open[0]!.land();
+      await done;
+      expect(result()?.ok).toBe(true);
+      gate.resolve();
+      await settle();
+      expect(finished).toEqual(["outer.run", "late.run"]);
+      expect(returned).toBe(false);
+      // A rejected write nobody waits for would fail the run as an unhandled rejection.
+      open[1]!.fail();
+      await settle();
+      expect(returned).toBe(true);
+    });
+  });
 });
 
 describe("registry.list and registry.get", () => {

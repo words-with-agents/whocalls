@@ -1001,7 +1001,7 @@ export default {
 };
 ```
 
-The `onCall` hook is awaited after each completed call, including nested calls. Its event carries `caller`, `user`, `actor`, `parent`, `result` and unexpected handler or report errors. Errors in `onCall` are swallowed. This example counts two UI calls and one MCP call.
+The `onCall` hook runs after each completed call, including nested calls, in the order they finish. The outermost caller gets its result once all of those audit writes have landed. A handler does not wait for the writes of its nested calls, so up to 32 can overlap when it makes them in turn. Its event carries `caller`, `user`, `actor`, `parent`, `result` and unexpected handler or report errors. Errors in `onCall` are swallowed. This example counts two UI calls and one MCP call.
 
 ### `src/usage.ts`
 
