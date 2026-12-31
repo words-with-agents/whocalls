@@ -1008,6 +1008,19 @@ describe("cancelling on stdio", () => {
     expect(client.answered.map(({ id }) => id)).toEqual([2]);
   });
 
+  it("lets go of an answered call while the host's signal lives on", async () => {
+    const host = new AbortController();
+    const client = connect(() => ({ signal: host.signal }));
+    await client.start(1, "done");
+    const left = vi.fn();
+    client.signal("done").addEventListener("abort", left);
+    client.calls.get("done")!.finish();
+    await vi.waitFor(() => expect(client.answered).toHaveLength(1));
+    host.abort();
+    expect(left).not.toHaveBeenCalled();
+    await client.end();
+  });
+
   it("never starts a call cancelled while the host loads its context", async () => {
     const client = connect();
     await client.send(request(1, "early"), cancel(1), request(2, "next"));

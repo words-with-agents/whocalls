@@ -372,7 +372,7 @@ export const cli = createCli(registry, {
 
 ## Declare MCP tools
 
-Call `createMcpServer` for an SDK-free server with `fetch` (passing `Request` to `context`) and `stdio` (passing `undefined`). It supports `2026-07-28`, `2025-11-25` and `2025-06-18`. With `mcp` in `callers`, passing `mcp: server` to `createCli` adds `acme mcp` over stdio. A client that cancels a call, by `notifications/cancelled` on stdio or by closing the HTTP response, aborts `ctx.signal`. A call cancelled before its handler starts never runs. A handler that ignores the signal runs on, and a write stopped midway keeps what it changed.
+Call `createMcpServer` for an SDK-free server with `fetch` (passing `Request` to `context`) and `stdio` (passing `undefined`). It supports `2026-07-28`, `2025-11-25` and `2025-06-18`. With `mcp` in `callers`, passing `mcp: server` to `createCli` adds `acme mcp` over stdio. A client that cancels a call, by `notifications/cancelled` on stdio or by closing the HTTP response, aborts `ctx.signal`. A call cancelled before its handler starts never runs. A handler that ignores the signal runs on, and a write stopped midway keeps what it changed. Once a call finishes, its `ctx.signal` no longer aborts, so give work that outlives the call a signal of your own through `app`.
 
 ### `src/mcp.ts`
 

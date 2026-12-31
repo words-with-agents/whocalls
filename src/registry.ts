@@ -359,8 +359,8 @@ export function createRegistry<const Ops extends readonly Operation[]>(
 
     if (cancelled()) return fail("no", cancelledFailure(name));
 
-    const timeout = new AbortController();
-    const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout.signal]) : timeout.signal;
+    const controller = new AbortController();
+    const { signal } = controller;
     // A nested call keeps its own limits: this call's timer already bounds it.
     const nested = { ...ctx, signal, timeoutMs: undefined };
     const runCtx: RunContext<App> = {
@@ -379,8 +379,9 @@ export function createRegistry<const Ops extends readonly Operation[]>(
 
     const limit = ctx.timeoutMs ?? op.timeoutMs ?? (op.longRunning ? undefined : options.timeoutMs);
     let raw: unknown;
+    if (ctx.signal) follow(ctx.signal, controller);
     try {
-      raw = await withTimeout((async () => op.run(value, runCtx))(), limit, timeout);
+      raw = await withTimeout((async () => op.run(value, runCtx))(), limit, controller);
     } catch (error) {
       const changed = writesNothing ? "no" : "unknown";
       if (error instanceof TimedOut) {
@@ -405,6 +406,8 @@ export function createRegistry<const Ops extends readonly Operation[]>(
             ? "Check what it changed before calling again."
             : "Call again; if it fails the same way, report it.",
       });
+    } finally {
+      if (ctx.signal) unfollow(ctx.signal, controller);
     }
 
     const kept = raw instanceof Unchanged ? raw : undefined;
@@ -512,6 +515,62 @@ export function exclusionOf(op: Operation<never>, caller: Caller): string | unde
 /** The CLI command words of an operation. */
 export function commandOf(op: Operation<never>): string[] {
   return op.cli?.command ?? op.name.split(".");
+}
+
+/** The running calls each signal stops. */
+const running = new WeakMap<AbortSignal, Set<AbortController>>();
+/** The signal a finished call followed, for the calls its handler left running or makes later. */
+const inherited = new WeakMap<AbortSignal, AbortSignal>();
+
+function sourceOf(signal: AbortSignal): AbortSignal {
+  let source = signal;
+  let next = inherited.get(source);
+  while (next && !source.aborted) {
+    source = next;
+    next = inherited.get(source);
+  }
+  return source;
+}
+
+/**
+ * Aborts `call` when `signal` aborts, until `unfollow`. `AbortSignal.any` has no way to stop: a
+ * listener the handler leaves on its signal would keep the finished call in memory while `signal` lives.
+ */
+function follow(signal: AbortSignal, call: AbortController): void {
+  const source = sourceOf(signal);
+  if (source.aborted) return call.abort(source.reason);
+  let calls = running.get(source);
+  if (!calls) {
+    calls = new Set();
+    running.set(source, calls);
+    // One listener for all: adding or removing one walks the signal's whole list in Node.
+    source.addEventListener("abort", stopCalls, { once: true });
+  }
+  calls.add(call);
+}
+
+function unfollow(signal: AbortSignal, call: AbortController): void {
+  const source = sourceOf(signal);
+  for (const nested of running.get(call.signal) ?? []) follow(source, nested);
+  inherited.set(call.signal, source);
+  const calls = running.get(source);
+  if (!calls?.delete(call) || calls.size > 0) return;
+  running.delete(source);
+  source.removeEventListener("abort", stopCalls);
+}
+
+function stopCalls(this: AbortSignal): void {
+  // Collected before any abort: one call aborting the next overflows the stack when calls nest deeply.
+  const stopped: AbortController[] = [];
+  const signals: AbortSignal[] = [this];
+  for (const signal of signals) {
+    for (const call of running.get(signal) ?? []) {
+      stopped.push(call);
+      signals.push(call.signal);
+    }
+    running.delete(signal);
+  }
+  for (const call of stopped) call.abort(this.reason);
 }
 
 class TimedOut {}

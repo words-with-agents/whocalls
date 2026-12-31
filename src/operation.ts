@@ -19,6 +19,7 @@ export interface CallContext<App = unknown> {
 }
 
 export interface RunContext<App = unknown> extends CallContext<App> {
+  /** Aborts on the caller's abort or the timeout, until the call settles. Work left running needs a signal of the host's, from `app`. */
   signal: AbortSignal;
   /** Runs another operation through the same pipeline and context, and returns its output or throws its failure as an `OperationError`. */
   call<Output, Accepts>(
