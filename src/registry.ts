@@ -238,14 +238,17 @@ export function createRegistry<const Ops extends readonly Operation[]>(
   assertDefinitions(operations, options);
   const byName = new Map<string, Operation<App>>(operations.map((op) => [op.name, op]));
 
-  async function allowed(
+  /** Not async, so `permission` can tell an answer it has from one it must wait for. */
+  function allowed(
     ctx: CallContext<App>,
     op: Operation<App>,
     input?: unknown,
-  ): Promise<Verdict> {
-    const verdict = (await options.allow?.(ctx, op)) ?? true;
-    if (verdict !== true) return verdict;
-    return (await (input === undefined ? op.allow?.(ctx) : op.allow?.(ctx, input))) ?? true;
+  ): Verdict | Promise<Verdict> {
+    return answered(options.allow?.(ctx, op), (verdict) =>
+      verdict === true
+        ? answered(input === undefined ? op.allow?.(ctx) : op.allow?.(ctx, input), (own) => own)
+        : verdict,
+    );
   }
 
   async function call(
@@ -499,9 +502,9 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     return ctx.timeoutMs ?? op.timeoutMs ?? options.timeoutMs;
   }
 
-  function verdictOf(ctx: CallContext<App>, op: Operation<App>): Promise<Verdict> {
+  function verdictOf(ctx: CallContext<App>, op: Operation<App>): Verdict | Promise<Verdict> {
     if (ctx.readOnly && op.kind !== "read" && !op.readOnlyWhen) {
-      return Promise.resolve({ needs: "a session that can write" });
+      return { needs: "a session that can write" };
     }
     return allowed(ctx, op);
   }
@@ -721,16 +724,32 @@ function stopCalls(this: AbortSignal): void {
 
 class TimedOut {}
 
+/** Any thenable, since a host may return a query builder that runs when awaited. */
+function isPending<T>(answer: T | Promise<T>): answer is Promise<T> {
+  // SAFETY: optional chaining handles nullish answers and we check the unknown property before treating it as callable.
+  return typeof (answer as { then?: unknown } | undefined)?.then === "function";
+}
+
+/** Passes a hook's verdict on, at once when it has one. No hook, or one that returns nothing, allows. */
+function answered(
+  verdict: Verdict | undefined | Promise<Verdict | undefined>,
+  next: (verdict: Verdict) => Verdict | Promise<Verdict>,
+): Verdict | Promise<Verdict> {
+  if (!isPending(verdict)) return next(verdict ?? true);
+  return Promise.resolve(verdict).then((late) => next(late ?? true));
+}
+
 /**
  * What `allow` answers, or a throw once `ms` pass or `signal` aborts: a hung `allow` cannot be
  * stopped, only left behind. The race handles its late rejection.
  */
 async function permission<T>(
-  asked: Promise<T>,
+  asked: T | Promise<T>,
   subject: string,
   ms: number | undefined,
   signal: AbortSignal | undefined,
 ): Promise<T> {
+  if (!isPending(asked)) return asked;
   const stop = new AbortController();
   const source = signal && relay(signal);
   let answer = asked;
