@@ -848,6 +848,28 @@ describe("the body limit of fetch", () => {
     });
   });
 
+  it("answers 413 before the host reads its clone of the request", async () => {
+    const request = new Request(URL_, { method: "POST", body: ping });
+    const copy = request.clone();
+    const response = await limited(1).fetch(request);
+    expect(response.status).toBe(413);
+    expect(await copy.text()).toBe(ping);
+  });
+
+  it("keeps the size error when cancelling the body fails", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start: (controller) => controller.enqueue(new TextEncoder().encode(ping)),
+      cancel() {
+        throw new Error("connection reset");
+      },
+    });
+    const response = await limited(1).fetch(
+      new Request(URL_, { method: "POST", body, duplex: "half" } as RequestInit),
+    );
+    expect(response.status).toBe(413);
+    expect(errorOf((await response.json()) as JsonRpcResponse).code).toBe(-32600);
+  });
+
   it("reads nothing when content-length is past the limit", async () => {
     const headers = { "content-length": String(16 * MIB) };
     expect(await stream(limited(), pingOf(16 * MIB), headers)).toMatchObject({

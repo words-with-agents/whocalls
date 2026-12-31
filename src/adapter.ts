@@ -173,11 +173,22 @@ export async function readBody(request: Request, maxBytes: number): Promise<stri
   const decoder = new TextDecoder();
   let size = 0;
   let text = "";
-  for await (const chunk of request.body) {
-    size += chunk.byteLength;
-    // Leaving the loop cancels the stream, so a sender with no or a false length stops here.
-    if (size > maxBytes) return undefined;
-    text += decoder.decode(chunk, { stream: true });
+  const reader = request.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      size += value.byteLength;
+      if (size > maxBytes) {
+        // Cancellation can wait for a request clone that the host reads after our response.
+        void reader.cancel().catch(() => {
+          // A cleanup failure cannot change the size already observed.
+        });
+        return undefined;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
   }
-  return text + decoder.decode();
 }
