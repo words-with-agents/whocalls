@@ -366,14 +366,21 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     const runCtx: RunContext<App> = {
       ...nested,
       call: async (target: string | Operation<App>, nestedInput: unknown) => {
-        const result = await call(
-          typeof target === "string" ? target : target.name,
-          nestedInput,
-          nested,
-          name,
-        );
-        if (result.ok) return result.output;
-        throw new OperationError(result.failure);
+        // Permission and approval hooks may still be waiting when this handler returns.
+        const child = new AbortController();
+        follow(signal, child);
+        try {
+          const result = await call(
+            typeof target === "string" ? target : target.name,
+            nestedInput,
+            { ...nested, signal: child.signal },
+            name,
+          );
+          if (result.ok) return result.output;
+          throw new OperationError(result.failure);
+        } finally {
+          unfollow(signal, child);
+        }
       },
     };
 

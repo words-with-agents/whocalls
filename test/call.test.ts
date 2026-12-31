@@ -632,7 +632,10 @@ describe("running handlers", () => {
   });
 
   /** A registry of reads named by key, so a test can write how one handler calls another. */
-  function reads(handlers: Record<string, (runCtx: RunContext) => unknown>) {
+  function reads(
+    handlers: Record<string, (runCtx: RunContext) => unknown>,
+    allow?: (signal: AbortSignal | undefined, name: string) => Promise<true>,
+  ) {
     return createRegistry(
       Object.entries(handlers).map(([name, handler]) =>
         defineOperation()({
@@ -641,6 +644,7 @@ describe("running handlers", () => {
           summary: "Run.",
           description: "Runs.",
           input: toStandardJsonSchema(v.object({})),
+          allow: allow && ((context) => allow(context.signal, name)),
           run: async (_input, runCtx) => handler(runCtx),
         }),
       ),
@@ -775,6 +779,36 @@ describe("running handlers", () => {
     });
     await jobs.call("outer.run", {}, { ...ctx, timeoutMs: 20 });
     expect(child.reason).toMatchObject({ name: "TimeoutError" });
+  });
+
+  it("8. keeps a pending nested permission check cancellable after the parent returns", async () => {
+    const host = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let permission: AbortSignal | undefined;
+    let pending!: Promise<unknown>;
+    const jobs = reads(
+      {
+        "outer.run": async (runCtx) => {
+          pending = runCtx.call("inner.run", {});
+          await started.promise;
+        },
+        "inner.run": ({ signal }) => signal.reason,
+      },
+      async (signal, name) => {
+        if (name === "inner.run") {
+          permission = signal;
+          started.resolve();
+          await resume.promise;
+        }
+        return true as const;
+      },
+    );
+    await jobs.call("outer.run", {}, { ...ctx, signal: host.signal });
+    host.abort("shutdown");
+    resume.resolve();
+    expect(await pending).toBe("shutdown");
+    expect(permission?.reason).toBe("shutdown");
   });
 
   it("8. ignores synthetic abort events and still follows the caller", async () => {
