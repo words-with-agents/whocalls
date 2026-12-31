@@ -372,7 +372,7 @@ export const cli = createCli(registry, {
 
 ## Declare MCP tools
 
-Call `createMcpServer` for an SDK-free server with `fetch` (passing `Request` to `context`) and `stdio` (passing `undefined`). It supports `2026-07-28`, `2025-11-25` and `2025-06-18`. With `mcp` in `callers`, passing `mcp: server` to `createCli` adds `acme mcp` over stdio. A client that cancels a call, by `notifications/cancelled` on stdio or by closing the HTTP response, aborts `ctx.signal`. A handler that ignores the signal runs on, and a write stopped midway keeps what it changed.
+Call `createMcpServer` for an SDK-free server with `fetch` (passing `Request` to `context`) and `stdio` (passing `undefined`). It supports `2026-07-28`, `2025-11-25` and `2025-06-18`. With `mcp` in `callers`, passing `mcp: server` to `createCli` adds `acme mcp` over stdio. A client that cancels a call, by `notifications/cancelled` on stdio or by closing the HTTP response, aborts `ctx.signal`. A call cancelled before its handler starts never runs. A handler that ignores the signal runs on, and a write stopped midway keeps what it changed.
 
 ### `src/mcp.ts`
 
@@ -1069,6 +1069,7 @@ Rejections before `run` report `changed: "no"`. A write that throws or times out
 | `WHOCALLS_READ_ONLY`         | 403         | 1             | Requested input writes in read-only mode.                                                                            |
 | `WHOCALLS_NOT_ALLOWED`       | 403         | 1             | Permission hook refused. `needs` says what is missing.                                                               |
 | `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | Approval missing. Optional `approvalUrl` points to the approval page.                                                |
+| `WHOCALLS_CANCELLED`         | 499         | 1             | `ctx.signal` aborted before `run`. A single-use approval already checked stays used.                                 |
 | `WHOCALLS_TIMEOUT`           | 504         | 1             | The call exceeded its effective time limit.                                                                          |
 | `WHOCALLS_FAILED`            | 500         | 1             | Unexpected handler or `report` error hidden from callers and sent to [`onCall`](#trace-ui-calls).                    |
 | `WHOCALLS_HOST_FAILED`       | 500         | 1             | Adapter caught a throwing host hook (`context`, `allow`, `approval.check`, `unknown`, `caller`) and hid its message. |

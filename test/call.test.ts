@@ -411,7 +411,7 @@ describe("registry.call, in pipeline order", () => {
     expect(success(await gated.call("flags.set", production, ctx)).changed).toBe("yes");
   });
 
-  it("8. turns report into the message", async () => {
+  it("9. turns report into the message", async () => {
     const result = success(await call("flags.set", staging, operator()));
     expect(result).toMatchObject({
       ok: true,
@@ -423,7 +423,7 @@ describe("registry.call, in pipeline order", () => {
     expect(result.durationMs).toBeGreaterThanOrEqual(0);
   });
 
-  it("8. keeps the message of unchanged() and reports changed: no", async () => {
+  it("9. keeps the message of unchanged() and reports changed: no", async () => {
     const result = success(await call("flags.set", { ...staging, state: "on" }, operator()));
     expect(result).toMatchObject({
       changed: "no",
@@ -432,7 +432,7 @@ describe("registry.call, in pipeline order", () => {
     });
   });
 
-  it("8. a report that throws fails, and says the write may have changed something", async () => {
+  it("9. a report that throws fails, and says the write may have changed something", async () => {
     const operation = defineOperation<App>();
     const add = operation({
       name: "notes.add",
@@ -511,7 +511,96 @@ describe("running handlers", () => {
   }
   const ctx = { caller: "cli", app: undefined };
 
-  it("7. times out, aborts the signal and says the limit and the elapsed time", async () => {
+  /** A write behind an async `allow` and a single-use approval, each of which can cancel the call. */
+  function gated(cancelDuring?: "allow" | "approval") {
+    const controller = new AbortController();
+    const run = vi.fn(async () => null);
+    const onCall = vi.fn<(event: CallEvent) => void>();
+    const check = vi.fn(async () => {
+      await Promise.resolve();
+      if (cancelDuring === "approval") controller.abort();
+      return true;
+    });
+    const operation = defineOperation<null>()({
+      name: "job.run",
+      kind: "write",
+      summary: "Run.",
+      description: "Runs.",
+      input: toStandardJsonSchema(v.object({})),
+      report: () => "Ran.",
+      approval: "person",
+      run,
+    });
+    const job = createRegistry([operation], {
+      name: "jobs",
+      version: "1.0.0",
+      callers: ["cli"],
+      allow: async (): Promise<true> => {
+        await Promise.resolve();
+        if (cancelDuring === "allow") controller.abort();
+        return true;
+      },
+      approval: { check },
+      onCall,
+    });
+    const start = () =>
+      job.call("job.run", {}, { caller: "cli", app: null, signal: controller.signal });
+    return { start, run, check, onCall };
+  }
+
+  it.each([
+    ["allow", 0],
+    ["approval", 1],
+  ] as const)("7. never runs a write cancelled during %s", async (step, checks) => {
+    const { start, run, check, onCall } = gated(step);
+    const result = failure(await start());
+    expect(result).toMatchObject({ changed: "no", failure: { code: "WHOCALLS_CANCELLED" } });
+    expect(run).not.toHaveBeenCalled();
+    // Cancelled during `allow`, the call leaves a single-use approval for the next one.
+    expect(check).toHaveBeenCalledTimes(checks);
+    expect(onCall).toHaveBeenCalledOnce();
+    expect(onCall.mock.calls[0]![0].result).toEqual(result);
+  });
+
+  it("7. runs a call whose signal nobody aborted", async () => {
+    const { start, run } = gated();
+    expect(success(await start()).changed).toBe("yes");
+    expect(run).toHaveBeenCalledOnce();
+  });
+
+  it("7. lets a cancelled handler clean up through ctx.call", async () => {
+    const controller = new AbortController();
+    const release = vi.fn(async () => null);
+    const base = {
+      kind: "write",
+      summary: "Run.",
+      description: "Runs.",
+      input: toStandardJsonSchema(v.object({})),
+      report: () => "Ran.",
+    } as const;
+    const unlock = defineOperation<null>()({ ...base, name: "lock.release", run: release });
+    const deploy = defineOperation<null>()({
+      ...base,
+      name: "deploy.run",
+      run: async (_input, runCtx) => {
+        try {
+          controller.abort();
+          runCtx.signal.throwIfAborted();
+        } finally {
+          await runCtx.call(unlock, {});
+        }
+      },
+    });
+    const jobs = createRegistry([unlock, deploy], {
+      name: "jobs",
+      version: "1.0.0",
+      callers: ["cli"],
+    });
+    await jobs.call("deploy.run", {}, { caller: "cli", app: null, signal: controller.signal });
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it("8. times out, aborts the signal and says the limit and the elapsed time", async () => {
     let signal: AbortSignal | undefined;
     const slow = single(
       "write",
@@ -528,14 +617,14 @@ describe("running handlers", () => {
     expect(signal?.aborted).toBe(true);
   });
 
-  it("7. a read that times out changed nothing", async () => {
+  it("8. a read that times out changed nothing", async () => {
     const result = failure(
       await single("read", () => new Promise(() => {}), 10).call("job.run", {}, ctx),
     );
     expect(result).toMatchObject({ changed: "no", failure: { code: "WHOCALLS_TIMEOUT" } });
   });
 
-  it("7. joins the caller's signal", async () => {
+  it("8. joins the caller's signal", async () => {
     const controller = new AbortController();
     let seen: AbortSignal | undefined;
     const job = single("read", (_input, runCtx) => {
@@ -547,7 +636,7 @@ describe("running handlers", () => {
     expect(seen?.aborted).toBe(true);
   });
 
-  it("7. a write that throws reports changed: unknown", async () => {
+  it("8. a write that throws reports changed: unknown", async () => {
     const result = failure(
       await single("write", () => {
         throw new Error("disk full at sk-123");
@@ -559,7 +648,7 @@ describe("running handlers", () => {
     });
   });
 
-  it("7. a read that throws reports changed: no", async () => {
+  it("8. a read that throws reports changed: no", async () => {
     const result = failure(
       await single("read", () => {
         throw new Error("offline");
@@ -568,7 +657,7 @@ describe("running handlers", () => {
     expect(result).toMatchObject({ changed: "no", failure: { code: "WHOCALLS_FAILED" } });
   });
 
-  it("7. an OperationError gives its own code, why and fix", async () => {
+  it("8. an OperationError gives its own code, why and fix", async () => {
     const thrown = (changed?: "no") => () => {
       throw new OperationError({
         code: "JOB_LOCKED",

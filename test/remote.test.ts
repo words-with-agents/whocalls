@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { checkInterfaces } from "../src/check.ts";
 import { createCli } from "../src/cli.ts";
 import { createHttpHandler } from "../src/http.ts";
@@ -315,6 +315,15 @@ describe("a remote registry", () => {
       changed: "unknown",
       failure: { code: "WHOCALLS_BAD_RESPONSE" },
     });
+  });
+
+  it("sends nothing for a call cancelled before the request", async () => {
+    const fetch = vi.fn<Fetch>();
+    const jobs = createRemoteRegistry({ manifest, baseUrl: BASE, callers: ["cli"], fetch });
+    expect(
+      await jobs.call("jobs.import", {}, { ...ctx, signal: AbortSignal.abort() }),
+    ).toMatchObject({ changed: "no", failure: { code: "WHOCALLS_CANCELLED" } });
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("stops waiting at its timeout, unless the operation is long running", async () => {

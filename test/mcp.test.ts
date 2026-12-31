@@ -9,6 +9,7 @@ import {
   OperationDefinitionError,
   type HostContext,
   type Registry,
+  type RegistryOptions,
 } from "../src/index.ts";
 import { createMcpServer, type JsonRpcResponse, type McpServer, type McpTool } from "../src/mcp.ts";
 import { createApp, type App } from "./example/app.ts";
@@ -877,7 +878,8 @@ describe("stdio", () => {
 describe("cancelling on stdio", () => {
   /** A client that stays connected, and a `wait` tool whose calls the test ends one by one. */
   function connect(
-    host: () => Partial<HostContext<null>> | Promise<HostContext<null>> = () => ({}),
+    host: () => Partial<HostContext<null>> = () => ({}),
+    gates: Pick<RegistryOptions<null>, "allow" | "approval"> = {},
   ) {
     const calls = new Map<string, { signal: AbortSignal; finish(): void }>();
     const wait = defineOperation<null>()({
@@ -887,16 +889,17 @@ describe("cancelling on stdio", () => {
       description: "Waits until the test ends it.",
       input: toStandardJsonSchema(v.object({ call: v.string() })),
       mcp: { tool: "wait", title: "Wait" },
+      approval: gates.approval ? "person" : undefined,
       longRunning: true,
-      report: (call) => `Waited for ${call}.`,
+      report: () => "Waited.",
       run: ({ call }, { signal }) =>
         new Promise<string>((resolve) => {
           calls.set(call, { signal, finish: () => resolve(call) });
         }),
     });
     const server = createMcpServer(
-      createRegistry([wait], { name: "jobs", version: "1.0.0", callers: ["mcp"] }),
-      { context: async () => ({ app: null, ...(await host()) }) },
+      createRegistry([wait], { name: "jobs", version: "1.0.0", callers: ["mcp"], ...gates }),
+      { context: async () => ({ app: null, ...host() }) },
     );
     const input = new TransformStream<Uint8Array, Uint8Array>();
     const writer = input.writable.getWriter();
@@ -992,6 +995,31 @@ describe("cancelling on stdio", () => {
     client.calls.get("next")!.finish();
     await client.end();
     expect(client.answered.map(({ id }) => id)).toEqual([2]);
+  });
+
+  it.each(["allow", "approval"])("never starts a write cancelled during %s", async (step) => {
+    const reached = vi.fn();
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const hold = async (): Promise<true> => {
+      reached();
+      await gate;
+      return true;
+    };
+    const client = connect(undefined, {
+      allow: step === "allow" ? hold : () => true,
+      approval: { check: step === "approval" ? hold : () => true },
+    });
+    await client.send(request(1, "gated"));
+    await vi.waitFor(() => expect(reached).toHaveBeenCalled());
+    await client.send(cancel(1));
+    await client.settle();
+    open();
+    // A call that wrongly started would wait for the test, so give it the time to start.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(client.calls.has("gated")).toBe(false);
+    await client.end();
+    expect(client.answered).toEqual([]);
   });
 
   it("ignores ids that are unknown, malformed or finished, and a cancelled initialize", async () => {

@@ -161,8 +161,6 @@ export function createMcpServer<App>(
     const host = await options.context(request);
     // Closing the response stream cancels an HTTP request in MCP, so the handler sees it.
     if (!cancel) return callContext(host, "mcp", request?.signal);
-    // Cancelled while the host loaded its context: no answer goes out, so the call never starts.
-    cancel.throwIfAborted();
     const signal = host.signal ? AbortSignal.any([host.signal, cancel]) : cancel;
     return callContext({ ...host, signal }, "mcp", undefined);
   }
