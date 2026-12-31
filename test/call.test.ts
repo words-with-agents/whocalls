@@ -715,6 +715,7 @@ describe("running handlers", () => {
     const controller = new AbortController();
     const aborted: string[] = [];
     let started = 0;
+    let middle!: AbortSignal;
     let callLater = () => {};
     const wait =
       (name: string) =>
@@ -729,6 +730,7 @@ describe("running handlers", () => {
     const jobs = reads({
       "outer.run": (runCtx) => runCtx.call("middle.run", {}),
       "middle.run": async (runCtx) => {
+        middle = runCtx.signal;
         callLater = () => void runCtx.call("inner.later", {});
         void runCtx.call("inner.running", {});
         await vi.waitFor(() => expect(started).toBe(1));
@@ -737,11 +739,75 @@ describe("running handlers", () => {
       "inner.later": wait("later"),
     });
     await jobs.call("outer.run", {}, { ...ctx, signal: controller.signal });
+    expect(getEventListeners(middle, "abort")).toEqual([]);
     callLater();
     await vi.waitFor(() => expect(started).toBe(2));
     controller.abort();
     expect(aborted).toEqual(["running", "later"]);
     expect(getEventListeners(controller.signal, "abort")).toEqual([]);
+  });
+
+  it("8. follows real cancellation even when another listener stops propagation", async () => {
+    const host = new AbortController();
+    host.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+    const jobs = reads({
+      "job.run": ({ signal }) => {
+        host.abort("shutdown");
+        return signal.reason;
+      },
+    });
+    expect(await jobs.call("job.run", {}, { ...ctx, signal: host.signal })).toMatchObject({
+      output: "shutdown",
+    });
+  });
+
+  it("8. passes a timeout to nested calls even when the handler stops propagation", async () => {
+    let child!: AbortSignal;
+    const jobs = reads({
+      "outer.run": (runCtx) => {
+        runCtx.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+        return runCtx.call("inner.wait", {});
+      },
+      "inner.wait": ({ signal }) => {
+        child = signal;
+        return new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      },
+    });
+    await jobs.call("outer.run", {}, { ...ctx, timeoutMs: 20 });
+    expect(child.reason).toMatchObject({ name: "TimeoutError" });
+  });
+
+  it("8. ignores synthetic abort events and still follows the caller", async () => {
+    const host = new AbortController();
+    const jobs = reads({
+      "job.run": ({ signal }) => {
+        host.signal.dispatchEvent(new Event("abort"));
+        const early = signal.aborted;
+        host.abort("shutdown");
+        return [early, signal.reason];
+      },
+    });
+    expect(await jobs.call("job.run", {}, { ...ctx, signal: host.signal })).toMatchObject({
+      output: [false, "shutdown"],
+    });
+  });
+
+  it("8. only ctx.call inherits cancellation after its parent finishes", async () => {
+    const host = new AbortController();
+    let finished!: AbortSignal;
+    const jobs = reads({
+      "outer.run": ({ signal }) => {
+        finished = signal;
+      },
+      "other.run": ({ signal }) => {
+        host.abort();
+        return signal.aborted;
+      },
+    });
+    await jobs.call("outer.run", {}, { ...ctx, signal: host.signal });
+    expect(await jobs.call("other.run", {}, { ...ctx, signal: finished })).toMatchObject({
+      output: false,
+    });
   });
 
   it("8. aborts calls nested thousands deep without overflowing the stack", async () => {
