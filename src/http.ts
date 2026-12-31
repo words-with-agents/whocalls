@@ -100,12 +100,19 @@ export function createHttpHandler<App>(
   }
 
   async function manifest(request: Request): Promise<Response> {
+    const query = new URL(request.url).searchParams;
+    const accessOnly = query.get("view") === "access";
+    const named = accessOnly ? query.get("operation") : null;
     const found = await hostStep("", async () =>
-      partitionRegistry(registry, await contextOf(request)),
+      partitionRegistry(
+        registry,
+        await contextOf(request),
+        named === null ? undefined : (op) => op.name === named,
+      ),
     );
     if (found instanceof HostFailure)
       return respond(found.result, failureStatus("WHOCALLS_HOST_FAILED"));
-    if (new URL(request.url).searchParams.get("view") === "access") {
+    if (accessOnly) {
       const access: HttpAccess = {
         operations: found.listed.map(({ name }) => ({ name })),
         denied: found.denied.map(({ operation, needs }) => ({ name: operation.name, needs })),

@@ -115,7 +115,7 @@ export interface HttpManifest {
   denied: (HttpManifestOperation & { needs: string })[];
 }
 
-/** What `GET <base>?view=access` returns: the manifest's access decisions without the definitions, for a caller that has them. */
+/** What `GET <base>?view=access` returns: the manifest's access decisions without the definitions, for a caller that has them. `&operation=<name>` narrows it to one operation. */
 export interface HttpAccess {
   operations: { name: string }[];
   denied: { name: string; needs: string }[];
