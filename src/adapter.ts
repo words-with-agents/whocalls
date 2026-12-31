@@ -122,14 +122,14 @@ export function callContext<App>(
   return ctx;
 }
 
-/** A read of a remote's access or manifest that passed its limit. Its text is ours, so a caller may see it. */
-export class RemoteTimeout extends OperationError {}
+/** A permission check, or a read of a remote's access or manifest, that passed its limit. Its text is ours, so a caller may see it. */
+export class ReadTimeout extends OperationError {}
 
 /** A step that ran host code, such as `context`, `allow` or `approval.check`, and threw. */
 export class HostFailure {
   readonly result: Extract<Result, { ok: false }>;
 
-  constructor(operation: string, timeout?: RemoteTimeout) {
+  constructor(operation: string, timeout?: ReadTimeout) {
     this.result = refusal(
       operation,
       timeout?.failure ?? {
@@ -141,7 +141,7 @@ export class HostFailure {
   }
 }
 
-/** Runs a step that calls host code. Any throw becomes a `HostFailure`, without its message unless it is a `RemoteTimeout`. */
+/** Runs a step that calls host code. Any throw becomes a `HostFailure`, without its message unless it is a `ReadTimeout`. */
 export async function hostStep<T>(
   operation: string,
   step: () => T | Promise<T>,
@@ -150,7 +150,7 @@ export async function hostStep<T>(
     return await step();
   } catch (error) {
     // The message reaches the caller, and a host error may carry a token or a query.
-    return new HostFailure(operation, error instanceof RemoteTimeout ? error : undefined);
+    return new HostFailure(operation, error instanceof ReadTimeout ? error : undefined);
   }
 }
 
