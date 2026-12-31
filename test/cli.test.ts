@@ -16,6 +16,7 @@ import {
   type Registry,
 } from "../src/index.ts";
 import { createMcpServer } from "../src/mcp.ts";
+import { exclusionOf } from "../src/registry.ts";
 import { fakeIo, type FakeIoOptions } from "./fake-io.ts";
 import { createApp, type App } from "./example/app.ts";
 import { operations, registry } from "./example/registry.ts";
@@ -762,6 +763,29 @@ describe("help follows allow and read-only mode", () => {
     expect(cli.stdout()).toContain("cache clear");
     expect(cli.stdout()).not.toContain("flags set");
     expect(cli.stdout()).not.toContain("keys rotate");
+  });
+
+  it("checks only the operations of the group it shows", async () => {
+    const checked: string[] = [];
+    const counted = createRegistry(operations, {
+      ...registry.options,
+      allow: (_ctx, op) => {
+        checked.push(op.name);
+        if (op.name === "cache.clear") throw new Error("permissions unavailable");
+        return op.name === "flags.set" ? { needs: "admin" } : true;
+      },
+    });
+    const flagCommands = operations
+      .filter((op) => op.name.startsWith("flags.") && exclusionOf(op, "cli") === undefined)
+      .map((op) => op.name);
+    for (const argv of [["flags"], ["flags", "--help"]]) {
+      const cli = harness({ tty: true, flags: counted });
+      expect(await cli.run(...argv)).toBe(0);
+      expect(cli.stdout()).toContain("flags find");
+      expect(cli.stdout()).not.toContain("flags set");
+      expect(checked.splice(0)).toEqual(flagCommands);
+    }
+    expect(await harness({ tty: true, flags: counted }).run("--help")).toBe(1);
   });
 });
 

@@ -289,13 +289,19 @@ export function createMcpServer<App>(
       const query = args.query ?? "";
       if (typeof query !== "string") return invalidArgument(name, "", "query", "a string");
       const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-      const operations = (await listedCatalog(ctx))
-        .filter((candidate) => {
-          const text = `${candidate.name} ${candidate.summary}`.toLowerCase();
-          return words.every((word) => text.includes(word));
-        })
-        .map(({ name: operation, kind, summary }) => ({ name: operation, kind, summary }));
-      return data({ operations });
+      // Matched before `allow` runs, which may look a permission up for each operation.
+      const listed = await listRegistry(registry, ctx, (candidate) => {
+        if (!isCatalog(candidate)) return false;
+        const text = `${candidate.name} ${candidate.summary}`.toLowerCase();
+        return words.every((word) => text.includes(word));
+      });
+      return data({
+        operations: listed.map(({ name: operation, kind, summary }) => ({
+          name: operation,
+          kind,
+          summary,
+        })),
+      });
     }
 
     const target = args.name;
@@ -331,10 +337,6 @@ export function createMcpServer<App>(
     if (!candidate || verdict !== true) return answer(deniedResult(), approval);
     const readOnly = name === CATALOG_TOOLS.runRead || ctx.readOnly;
     return answer(await registry.call(target, input, { ...ctx, readOnly }), approval, candidate);
-  }
-
-  async function listedCatalog(ctx: CallContext<App>): Promise<Operation<App>[]> {
-    return listRegistry(registry, ctx, isCatalog);
   }
 
   async function respond(

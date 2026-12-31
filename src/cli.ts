@@ -29,7 +29,7 @@ import {
   type Operation,
   type Result,
 } from "./operation.ts";
-import { closest, commandOf, type Registry } from "./registry.ts";
+import { closest, commandOf, listRegistry, type Registry } from "./registry.ts";
 
 /** A flag the host reads for every command, such as the address of the app to call. */
 export type HostFlag =
@@ -480,7 +480,7 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
     ]);
   }
 
-  /** Help for the commands under `prefix`, listing only the operations `listed` holds. */
+  /** Help for the group `prefix`, or for the whole tool without one, with the operations `listed` holds. */
   function rootHelp(prefix: string[], listed: ReadonlySet<string>): string {
     const about = options.groups?.[prefix.join(" ")];
     const lines = [
@@ -497,10 +497,7 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
       addToGroup(groups, group, [words.join(" "), summary]);
     };
     for (const command of commands) {
-      if (
-        listed.has(command.operation.name) &&
-        prefix.every((word, i) => command.words[i] === word)
-      ) {
+      if (listed.has(command.operation.name)) {
         const { summary } = command.operation;
         add(command.words, command.operation.cli?.default ? `${summary} (default)` : summary);
       }
@@ -633,9 +630,17 @@ export function createCli<App, const Flags extends HostFlags = Record<never, Hos
         return out.end();
       }
       // The help lists what this person may run, as tools/list and the manifest do.
+      // Only the group's operations are checked: `allow` may look a permission up for each one.
+      const shown = new Set(
+        commands
+          .filter((candidate) => words.every((word, i) => candidate.words[i] === word))
+          .map((candidate) => candidate.operation.name),
+      );
       const listed = await hostStep("", async () => {
         const ctx = callContext(await options.context(flags), "cli", undefined);
-        return await registry.list(readOnly ? { ...ctx, readOnly } : ctx);
+        return await listRegistry(registry, readOnly ? { ...ctx, readOnly } : ctx, (op) =>
+          shown.has(op.name),
+        );
       });
       if (listed instanceof HostFailure) return show(out, listed.result);
       out.write(rootHelp(words, new Set(listed.map((op) => op.name))));
