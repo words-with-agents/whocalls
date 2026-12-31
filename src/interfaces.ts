@@ -137,6 +137,7 @@ export interface HttpManifestOperation {
   longRunning?: true;
   /** It may need a person's approval: `approval` is set, as `"person"` or a predicate on the input. */
   approval?: true;
+  http?: { maxBytes: number };
   mcp?: { tool: string; title: string } | { via: string } | { catalog: true };
   cli?: { command?: string[]; positional?: string[]; default?: true };
   exclude?: Partial<Record<Caller, string>>;
