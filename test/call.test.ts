@@ -17,6 +17,7 @@ import {
   type Result,
   type ResultOf,
   type RunContext,
+  type Verdict,
 } from "../src/index.ts";
 import { createClient } from "../src/client.ts";
 import { createCli } from "../src/cli.ts";
@@ -935,6 +936,214 @@ describe("running handlers", () => {
         `OperationError status ${status} is not an HTTP error status, 400 to 599.`,
       );
     }
+  });
+});
+
+describe("an allow that hangs", () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  const ctx = { caller: "http", app: null };
+  const hang = () => new Promise<never>(() => {});
+  const after = (ms: number, verdict: Verdict = true) =>
+    new Promise<Verdict>((resolve) => setTimeout(() => resolve(verdict), ms));
+
+  /** A write named `job.run` whose `allow` the test writes, beside a read anyone may use. */
+  function jobs(
+    allow: () => Verdict | Promise<Verdict>,
+    limits: { operation?: number; registry?: number; longRunning?: true } = { registry: 1000 },
+    run: (ctx: RunContext<null>) => unknown = () => null,
+  ) {
+    const operation = defineOperation<null>();
+    const shared = {
+      summary: "Run.",
+      description: "Runs.",
+      input: toStandardJsonSchema(v.object({})),
+      mcp: { catalog: true },
+    } as const;
+    const handler = vi.fn(async (_input: unknown, runCtx: RunContext<null>) => run(runCtx));
+    const job = operation({
+      ...shared,
+      name: "job.run",
+      kind: "write",
+      allow,
+      timeoutMs: limits.operation,
+      longRunning: limits.longRunning,
+      report: () => "Ran.",
+      run: handler,
+    });
+    const look = operation({ ...shared, name: "job.look", kind: "read", run: () => null });
+    const registry = createRegistry([job, look], {
+      name: "jobs",
+      version: "1.0.0",
+      callers: ["http", "mcp"],
+      timeoutMs: limits.registry,
+    });
+    return { registry, handler };
+  }
+  /** The same jobs, with an unlimited `outer.run` whose handler calls `job.run`. */
+  function calling(
+    { operations, options }: ReturnType<typeof jobs>["registry"],
+    first?: () => void,
+  ) {
+    const outer = defineOperation<null>()({
+      name: "outer.run",
+      kind: "read",
+      description: "Runs.",
+      input: toStandardJsonSchema(v.object({})),
+      longRunning: true,
+      run: async (_input, runCtx) => {
+        first?.();
+        return runCtx.call("job.run", {});
+      },
+    });
+    return createRegistry([...operations, outer], { ...options, callers: ["http"] });
+  }
+  const timedOut = { changed: "no", failure: { code: "WHOCALLS_TIMEOUT" } };
+
+  it.each([
+    ["the registry's limit", { registry: 1000 }, {}, 1000],
+    ["the operation's own limit", { operation: 200, registry: 1000 }, {}, 200],
+    ["the call's limit", { operation: 200, registry: 1000 }, { timeoutMs: 50 }, 50],
+    ["the registry's limit when long-running", { registry: 1000, longRunning: true }, {}, 1000],
+  ] as const)("ends the call at %s", async (_, limits, extra, limit) => {
+    const { registry, handler } = jobs(hang, limits);
+    const settled = vi.fn();
+    const result = registry.call("job.run", {}, { ...ctx, ...extra });
+    void result.then(settled);
+    await vi.advanceTimersByTimeAsync(limit - 1);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledOnce();
+    expect(await result).toMatchObject(timedOut);
+    expect(failure(await result).failure.why).toContain(`within its ${limit} ms limit`);
+    expect(handler).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ["answers", () => after(1500)],
+    ["rejects", () => after(1500).then(() => Promise.reject(new Error("late")))],
+  ])("never runs the handler when allow %s after the limit", async (_, allow) => {
+    // Vitest fails the run on an unhandled rejection, so the second case also covers that.
+    const { registry, handler } = jobs(allow);
+    const result = registry.call("job.run", {}, ctx);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await result).toMatchObject(timedOut);
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("gives the handler its whole limit after a slow allow", async () => {
+    const { registry } = jobs(
+      () => after(900),
+      { registry: 1000 },
+      () => after(900),
+    );
+    const result = registry.call("job.run", {}, ctx);
+    await vi.advanceTimersByTimeAsync(1800);
+    expect(await result).toMatchObject({ ok: true, durationMs: 1800 });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("waits for a slow allow when no limit is set", async () => {
+    const { registry } = jobs(() => after(60_000), {});
+    const result = registry.call("job.run", {}, ctx);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await result).toMatchObject({ ok: true });
+  });
+
+  it.each([{ registry: 1000 }, {}])("ends a cancelled call at once, with %o", async (limits) => {
+    const { registry, handler } = jobs(hang, limits);
+    const host = new AbortController();
+    const result = registry.call("job.run", {}, { ...ctx, signal: host.signal });
+    await vi.advanceTimersByTimeAsync(50);
+    host.abort();
+    expect(await result).toMatchObject({
+      changed: "no",
+      failure: { code: "WHOCALLS_CANCELLED" },
+      durationMs: 50,
+    });
+    expect(handler).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(getEventListeners(host.signal, "abort")).toEqual([]);
+  });
+
+  it("still throws what allow throws in time", async () => {
+    const { registry } = jobs(() => Promise.reject(new Error("no database")));
+    await expect(registry.call("job.run", {}, ctx)).rejects.toThrow("no database");
+    await expect(registry.list(ctx)).rejects.toThrow("no database");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("lets a cancelled handler wait for a nested allow, without cutting it short", async () => {
+    const host = new AbortController();
+    const inner = jobs(() => after(900));
+    const result = calling(inner.registry, () => host.abort()).call(
+      "outer.run",
+      {},
+      { ...ctx, signal: host.signal },
+    );
+    await vi.advanceTimersByTimeAsync(900);
+    expect(await result).toMatchObject({ ok: true });
+    expect(inner.handler).toHaveBeenCalledOnce();
+  });
+
+  it("ends a nested allow at its limit", async () => {
+    const { registry, handler } = jobs(hang);
+    const result = calling(registry).call("outer.run", {}, ctx);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await result).toMatchObject(timedOut);
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("fails list and denied at the registry's limit, or at once when cancelled", async () => {
+    // The operation's own short limit does not fail a list that answers in time.
+    const slow = jobs(() => after(900), { operation: 10, registry: 1000 }).registry.list(ctx);
+    await vi.advanceTimersByTimeAsync(900);
+    expect((await slow).map((op) => op.name)).toEqual(["job.run", "job.look"]);
+
+    const { registry } = jobs(hang);
+    const reads = Promise.allSettled([registry.list(ctx), registry.denied(ctx)]);
+    await vi.advanceTimersByTimeAsync(1000);
+    const failure = { code: "WHOCALLS_TIMEOUT" };
+    expect(await reads).toMatchObject([{ reason: { failure } }, { reason: { failure } }]);
+
+    const host = new AbortController();
+    const cancelled = Promise.allSettled([registry.list({ ...ctx, signal: host.signal })]);
+    host.abort("gone");
+    expect(await cancelled).toEqual([{ status: "rejected", reason: "gone" }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("reaches HTTP and MCP callers as a timeout", async () => {
+    const { registry } = jobs(hang);
+    const context = () => ({ app: null });
+    const http = createHttpHandler(registry, { base: "/operations", context });
+    const mcp = createMcpServer(registry, { context });
+    const send = (method: string, params = {}) =>
+      mcp.handle({ jsonrpc: "2.0", id: 1, method, params });
+    const answers = Promise.all([
+      http.fetch(new Request("https://jobs.example/operations")),
+      http.fetch(
+        new Request("https://jobs.example/operations/job.run", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        }),
+      ),
+      send("tools/list"),
+      send("tools/call", { name: "describe_operation", arguments: { name: "job.run" } }),
+    ]);
+    await vi.advanceTimersByTimeAsync(1000);
+    const [manifest, call, tools, described] = await answers;
+    for (const response of [manifest, call]) {
+      expect(response.status).toBe(504);
+      expect(await response.json()).toMatchObject(timedOut);
+    }
+    expect(tools).toMatchObject({ error: { code: -32603 } });
+    expect(described).toMatchObject({
+      result: { isError: true, structuredContent: timedOut },
+    });
   });
 });
 

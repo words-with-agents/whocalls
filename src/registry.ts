@@ -1,3 +1,4 @@
+import { ReadTimeout } from "./adapter.ts";
 import { CATALOG_TOOLS } from "./interfaces.ts";
 import {
   OperationDefinitionError,
@@ -63,7 +64,10 @@ export interface RegistryOptions<App = unknown> {
    * for its own write. Up to eight nested writes can run at once. Errors here are swallowed.
    */
   onCall?(event: CallEvent): void | Promise<void>;
-  /** The limit for an operation without its own `timeoutMs`. A `longRunning` operation has none unless it sets its own. */
+  /**
+   * The limit for an operation without its own `timeoutMs`, and for reading what the caller may use.
+   * `allow` and the handler each get all of it. A `longRunning` handler has none unless it sets its own.
+   */
   timeoutMs?: number;
   docs?(code: string): string | undefined;
 }
@@ -347,7 +351,18 @@ export function createRegistry<const Ops extends readonly Operation[]>(
       });
     }
 
-    const verdict = await allowed(ctx, op, value);
+    // A nested call still runs: a handler that was cancelled may be releasing a lock or undoing a step.
+    const stop = parent === undefined ? ctx.signal : undefined;
+    const cancelled = () => stop?.aborted === true;
+
+    let verdict: Verdict;
+    try {
+      verdict = await permission(allowed(ctx, op, value), name, permissionLimit(ctx, op), stop);
+    } catch (error) {
+      if (cancelled()) return fail("no", cancelledFailure(name));
+      if (error instanceof ReadTimeout) return fail("no", error.failure);
+      throw error;
+    }
     if (verdict !== true) {
       return fail("no", {
         code: "WHOCALLS_NOT_ALLOWED",
@@ -357,8 +372,6 @@ export function createRegistry<const Ops extends readonly Operation[]>(
       });
     }
 
-    // A nested call still runs: a handler that was cancelled may be releasing a lock or undoing a step.
-    const cancelled = () => parent === undefined && ctx.signal?.aborted === true;
     // Here too, so a call cancelled during `allow` does not use up a person's approval.
     if (cancelled()) return fail("no", cancelledFailure(name));
 
@@ -478,6 +491,11 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     };
   }
 
+  // A `longRunning` operation gets the registry's limit here: only its handler takes long.
+  function permissionLimit(ctx: CallContext<App>, op: Operation<App>): number | undefined {
+    return ctx.timeoutMs ?? op.timeoutMs ?? options.timeoutMs;
+  }
+
   function verdictOf(ctx: CallContext<App>, op: Operation<App>): Promise<Verdict> {
     if (ctx.readOnly && op.kind !== "read" && !op.readOnlyWhen) {
       return Promise.resolve({ needs: "a session that can write" });
@@ -497,9 +515,11 @@ export function createRegistry<const Ops extends readonly Operation[]>(
       }
     }
     // Side by side: an async `allow` may look permissions up once per operation.
-    return Promise.all(
+    const asked = Promise.all(
       served.map(async (op): Promise<[Operation<App>, Verdict]> => [op, await verdictOf(ctx, op)]),
     );
+    // Not each operation's own `timeoutMs`: one short limit would fail the whole list.
+    return permission(asked, "the list", ctx.timeoutMs ?? options.timeoutMs, ctx.signal);
   }
 
   async function partition(
@@ -517,7 +537,7 @@ export function createRegistry<const Ops extends readonly Operation[]>(
 
   async function check(ctx: CallContext<App>, op: Operation<App>): Promise<Verdict | undefined> {
     if (exclusionOf(op, ctx.caller) !== undefined) return undefined;
-    return verdictOf(ctx, op);
+    return permission(verdictOf(ctx, op), op.name, permissionLimit(ctx, op), ctx.signal);
   }
 
   const registry: Registry<App, Ops> = {
@@ -690,6 +710,40 @@ function stopCalls(this: AbortSignal): void {
 }
 
 class TimedOut {}
+
+/**
+ * What `allow` answers, or a throw once `ms` pass or `signal` aborts: a hung `allow` cannot be
+ * stopped, only left behind. The race handles its late rejection.
+ */
+async function permission<T>(
+  asked: Promise<T>,
+  subject: string,
+  ms: number | undefined,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  const stop = new AbortController();
+  const source = signal && relay(signal);
+  let answer = asked;
+  if (source) {
+    const stopped = new Promise<never>((_, reject) => {
+      stop.signal.addEventListener("abort", () => reject(stop.signal.reason));
+    });
+    answer = Promise.race([asked, stopped]);
+    follow(source, stop);
+  }
+  try {
+    return await withTimeout(answer, ms, stop);
+  } catch (error) {
+    if (!(error instanceof TimedOut)) throw error;
+    throw new ReadTimeout({
+      code: "WHOCALLS_TIMEOUT",
+      why: `The permission check for ${subject} did not answer within its ${ms} ms limit, so nothing ran.`,
+      fix: "Call again. If it keeps happening, the host's permission lookup is not answering.",
+    });
+  } finally {
+    unfollow(source, stop);
+  }
+}
 
 function withTimeout<T>(
   promise: Promise<T>,
