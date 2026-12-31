@@ -58,10 +58,9 @@ export interface RegistryOptions<App = unknown> {
   /** Explains a name the registry does not have, such as an operation of a feature that is off. `undefined` keeps the closest names. */
   unknown?(name: string): { why: string; fix?: string } | undefined;
   /**
-   * Called after every call, for usage counts and audit (whoacted), in the order the calls finish.
-   * The outermost caller waits for it, nested calls included, though no longer for a nested call's than
-   * the time limit it ran under. A handler does not wait for its nested calls', so those writes can
-   * overlap. Errors here are swallowed.
+   * Called after every call, for usage counts and audit (whoacted), in finish order among nested calls.
+   * The outermost caller waits for nested writes until their enclosing deadlines and always waits
+   * for its own write. Up to eight nested writes can run at once. Errors here are swallowed.
    */
   onCall?(event: CallEvent): void | Promise<void>;
   /** The limit for an operation without its own `timeoutMs`. A `longRunning` operation has none unless it sets its own. */
@@ -220,6 +219,8 @@ const MAX_AUDIT_WRITES = 8;
 /** The `onCall` writes an outermost call and its nested calls have in flight. */
 interface AuditWrites {
   pending: Set<Promise<void>>;
+  active: number;
+  queue: (() => void)[];
   /** With this many in flight, a nested call waits for its own. */
   limit: number;
 }
@@ -247,32 +248,34 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     input: unknown,
     ctx: CallContext<App>,
     parent?: string,
-    audit: AuditWrites = { pending: new Set(), limit: MAX_AUDIT_WRITES },
+    audit: AuditWrites = { pending: new Set(), active: 0, queue: [], limit: MAX_AUDIT_WRITES },
     deadline = Infinity,
   ): Promise<Result> {
     let unexpected: unknown;
     const result = await pipeline(name, input, ctx, parent, audit, deadline, (error) => {
       unexpected = error;
     });
-    let write: void | Promise<void> = undefined;
-    try {
-      write = options.onCall?.({
-        caller: ctx.caller,
-        user: ctx.user,
-        actor: ctx.actor,
-        parent,
-        result,
-        error: unexpected,
-      });
-    } catch {
-      // Audit and counters must not change the result the caller gets.
-    }
-    const landed = write && track(write, audit.pending, deadline);
+    const hook = options.onCall?.bind(options);
+    const landed =
+      hook &&
+      track(
+        hook,
+        {
+          caller: ctx.caller,
+          user: ctx.user,
+          actor: ctx.actor,
+          parent,
+          result,
+          error: unexpected,
+        },
+        audit,
+        deadline,
+      );
     if (parent === undefined) {
       // Nobody waits after this, so a nested call the handler left running waits for its own write.
       audit.limit = 0;
       if (audit.pending.size) await Promise.all(audit.pending);
-    } else if (audit.pending.size >= audit.limit) {
+    } else if (audit.active >= audit.limit) {
       await landed;
     }
     return result;
@@ -536,15 +539,32 @@ export function createRegistry<const Ops extends readonly Operation[]>(
 }
 
 /**
- * Keeps `write` in `pending` until it settles or `deadline` passes, so a write that hangs cannot hold
- * a call with a time limit. The promise it returns settles with the write, and never rejects.
+ * The caller can stop waiting at its deadline, but only a settled write frees a connection.
+ * The outermost write needs its own slot so hung nested writes cannot block it.
  */
-function track(write: Promise<void>, pending: Set<Promise<void>>, deadline: number): Promise<void> {
+function track(
+  hook: (event: CallEvent) => void | Promise<void>,
+  event: CallEvent,
+  audit: AuditWrites,
+  deadline: number,
+): Promise<void> {
+  const { pending, queue } = audit;
+  const nested = event.parent !== undefined;
   const landed = (async () => {
+    if (nested) {
+      if (audit.active < MAX_AUDIT_WRITES) audit.active++;
+      else await new Promise<void>((resolve) => queue.push(resolve));
+    }
     try {
-      await write;
+      await hook(event);
     } catch {
-      // As for a synchronous throw: audit must not change the result the caller gets.
+      // Audit and counters must not change the result the caller gets.
+    } finally {
+      if (nested) {
+        const next = queue.shift();
+        if (next) next();
+        else audit.active--;
+      }
     }
   })();
   const waited: Promise<void> = new Promise<void>((resolve) => {

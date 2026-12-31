@@ -1188,6 +1188,42 @@ describe("onCall", () => {
         await settle();
       });
 
+      it("keeps expired writes in their slots until they settle", async () => {
+        const { start, open, result } = held(
+          {
+            "outer.run": async (ctx) => {
+              for (let i = 0; i < 9; i++) {
+                await ctx.call("middle.run", {});
+                await new Promise((resolve) => setTimeout(resolve, 20));
+              }
+              return null;
+            },
+            "middle.run": (ctx) => ctx.call("leaf.run", {}),
+            "leaf.run": () => null,
+          },
+          { "middle.run": 10 },
+        );
+        const done = start();
+        await settle();
+        for (let i = 0; i < 7; i++) {
+          const middle = open.pop()!;
+          expect(middle.name).toBe("middle.run");
+          middle.land();
+          await vi.advanceTimersByTimeAsync(20);
+        }
+        expect(open).toHaveLength(8);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(open).toHaveLength(8);
+        open.shift()!.land();
+        await settle();
+        expect(open.at(-1)?.name).toBe("middle.run");
+        for (const write of open) write.land();
+        await settle();
+        open.at(-1)!.land();
+        await done;
+        expect(failure(result()!).failure.code).toBe("WHOCALLS_TIMEOUT");
+      });
+
       it("ends at the limit of the nested call that made it when the outermost has none", async () => {
         const { start, finished, open, result } = held(
           {
