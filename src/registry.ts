@@ -518,8 +518,11 @@ export function sortKeys(_key: string, value: unknown): unknown {
 }
 
 export function closest(name: string, names: string[]): string[] {
+  const longest = names.reduce((length, candidate) => Math.max(length, candidate.length), 0);
+  // A caller picks the name's length; one over 32 characters longer than every candidate is no typo, so its tail can go.
+  const compared = name.slice(0, longest + 32);
   return names
-    .map((candidate) => ({ candidate, distance: distance(name, candidate) }))
+    .map((candidate) => ({ candidate, distance: distance(compared, candidate) }))
     .sort((a, b) => a.distance - b.distance)
     .slice(0, 3)
     .map(({ candidate }) => candidate);
