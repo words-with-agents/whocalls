@@ -330,6 +330,8 @@ describe("a remote registry", () => {
     // Answers after 50 ms, or fails when the call's signal aborts first.
     const slow: Fetch = (input, init) =>
       new Promise((resolve, reject) => {
+        // Header preparation can outlast the deadline, and abort events are not replayed.
+        init?.signal?.throwIfAborted();
         const name = new URL(new Request(input).url).pathname.split("/").at(-1)!;
         const timer = setTimeout(() => resolve(Response.json(ok(name))), 50);
         init?.signal?.addEventListener("abort", () => {

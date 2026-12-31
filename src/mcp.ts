@@ -158,11 +158,7 @@ export function createMcpServer<App>(
   }
 
   async function contextOf({ request, cancel }: Source): Promise<CallContext<App>> {
-    const host = await options.context(request);
-    // Closing the response stream cancels an HTTP request in MCP, so the handler sees it.
-    if (!cancel) return callContext(host, "mcp", request?.signal);
-    const signal = host.signal ? AbortSignal.any([host.signal, cancel]) : cancel;
-    return callContext({ ...host, signal }, "mcp", undefined);
+    return callContext(await options.context(request), "mcp", cancel ?? request?.signal);
   }
 
   /** The tools for `listed`, the operations `registry.list` returns, or all of them for the surface. */

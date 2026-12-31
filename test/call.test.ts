@@ -512,7 +512,7 @@ describe("running handlers", () => {
   const ctx = { caller: "cli", app: undefined };
 
   /** A write behind an async `allow` and a single-use approval, each of which can cancel the call. */
-  function gated(cancelDuring?: "allow" | "approval") {
+  function gated(cancelDuring?: "allow" | "hash" | "approval") {
     const controller = new AbortController();
     const run = vi.fn(async () => null);
     const onCall = vi.fn<(event: CallEvent) => void>();
@@ -528,7 +528,10 @@ describe("running handlers", () => {
       description: "Runs.",
       input: toStandardJsonSchema(v.object({})),
       report: () => "Ran.",
-      approval: "person",
+      approval: () => {
+        if (cancelDuring === "hash") queueMicrotask(() => controller.abort());
+        return true;
+      },
       run,
     });
     const job = createRegistry([operation], {
@@ -550,13 +553,14 @@ describe("running handlers", () => {
 
   it.each([
     ["allow", 0],
+    ["hash", 0],
     ["approval", 1],
   ] as const)("7. never runs a write cancelled during %s", async (step, checks) => {
     const { start, run, check, onCall } = gated(step);
     const result = failure(await start());
     expect(result).toMatchObject({ changed: "no", failure: { code: "WHOCALLS_CANCELLED" } });
     expect(run).not.toHaveBeenCalled();
-    // Cancelled during `allow`, the call leaves a single-use approval for the next one.
+    // Cancelled before `approval.check`, the call leaves a single-use approval for the next one.
     expect(check).toHaveBeenCalledTimes(checks);
     expect(onCall).toHaveBeenCalledOnce();
     expect(onCall.mock.calls[0]![0].result).toEqual(result);

@@ -434,6 +434,25 @@ describe("tools/call", () => {
     });
   });
 
+  it("honours HTTP cancellation when the host supplies a signal", async () => {
+    const { server, app } = setup({ signal: new AbortController().signal });
+    const response = await server.handle(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "set_flag", arguments: staging },
+      },
+      new Request(URL_, { signal: AbortSignal.abort() }),
+    );
+    expect(response).toMatchObject({
+      result: {
+        structuredContent: { changed: "no", failure: { code: "WHOCALLS_CANCELLED" } },
+      },
+    });
+    expect(app.store.notices).toEqual([]);
+  });
+
   it("runs a write through the registry and says what changed", async () => {
     const { app, server } = setup();
     const result = await call(server, "set_flag", staging);
@@ -1041,7 +1060,11 @@ describe("cancelling on stdio", () => {
     await client.settle();
     expect(client.signal("first").aborted).toBe(false);
     client.calls.get("first")!.finish();
-    await vi.waitFor(() => expect(client.answered.map(({ id }) => id).sort()).toEqual([1, 7, 8]));
+    await vi.waitFor(() =>
+      expect(client.answered.map(({ id }) => id).sort((a, b) => Number(a) - Number(b))).toEqual([
+        1, 7, 8,
+      ]),
+    );
     await client.send(cancel(1));
     await client.settle();
     expect(client.signal("first").aborted).toBe(false);
