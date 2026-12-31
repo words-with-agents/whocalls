@@ -1241,4 +1241,31 @@ describe("hints and caching", () => {
     });
     expect(allowCalls).toBe(1);
   });
+
+  it("checks only the operations a search matches", async () => {
+    const checked: string[] = [];
+    const counted = createRegistry([...operations, addNote, pinNote], {
+      ...registry.options,
+      allow: (_ctx, op) => {
+        checked.push(op.name);
+        if (op.name === "flags.export") throw new Error("permissions unavailable");
+        return op.name === "notes.pin" ? { needs: "admin" } : true;
+      },
+    });
+    const app = createApp("operator");
+    const server = createMcpServer(counted, { context: () => ({ app, user: { id: "u1" } }) });
+    const search = (query: string) => call(server, "search_operations", { query });
+
+    // A match the caller may not use looks the same as no match, and flags.export is never asked.
+    const denied = await search("notes PIN");
+    expect(denied.structuredContent).toEqual({ operations: [] });
+    expect(checked.splice(0)).toEqual(["notes.pin"]);
+
+    expect(await search("nothing-like-this")).toEqual(denied);
+    expect(checked).toEqual([]);
+
+    expect((await search("export")).structuredContent).toMatchObject({
+      failure: { code: "WHOCALLS_HOST_FAILED" },
+    });
+  });
 });
