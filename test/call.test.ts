@@ -66,6 +66,28 @@ describe("registry.call, in pipeline order", () => {
     expect(typo.failure.fix).toMatch(/^Use one of: flags\.set, /);
   });
 
+  it("1. suggests the operation meant when the typo is longer than every name", async () => {
+    const typo = `flags.set${"-please".repeat(4)}`;
+    expect(typo.length).toBeGreaterThan(Math.max(...operations.map((op) => op.name.length)));
+    const result = failure(await call(typo, staging, operator()));
+    expect(result.failure.fix).toMatch(/^Use one of: flags\.set, /);
+  });
+
+  // Comparing the whole name takes far longer than the runner's time limit for a test.
+  it("1. answers a very long unknown name without comparing all of it", async () => {
+    const names = Array.from({ length: 1000 }, (_, i) => `group.action${i}`);
+    const large = createRegistry(
+      names.map((name) => ({ ...operations[0], name, mcp: { catalog: true as const } })),
+      { name: "large", version: "1.0.0", callers: ["http"] },
+    );
+    const ctx = operator({ caller: "http" });
+    const { failure: refused } = failure(await large.call("x".repeat(200_000), {}, ctx));
+    expect(refused.code).toBe("WHOCALLS_UNKNOWN_OPERATION");
+    const suggested = /^Use one of: (.+)\.$/.exec(refused.fix ?? "")?.[1]?.split(", ");
+    expect(suggested).toHaveLength(3);
+    expect(names).toEqual(expect.arrayContaining(suggested ?? []));
+  });
+
   it("2. refuses an operation excluded for the caller, with the reason", async () => {
     const result = failure(await call("cache.clear", {}, operator({ caller: "mcp" })));
     expect(result.failure).toEqual({
