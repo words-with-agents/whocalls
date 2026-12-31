@@ -485,21 +485,61 @@ describe("a remote registry", () => {
     it("waits 30 seconds by default, for the manifest too, and leaves no timer behind", async () => {
       vi.useFakeTimers();
       try {
-        for (const read of [
-          (fetch: Fetch) => jobsOver(fetch).list(ctx),
-          (fetch: Fetch) => fetchManifest({ baseUrl: BASE, fetch }),
-        ]) {
+        const list = (fetch: Fetch) => jobsOver(fetch).list(ctx);
+        const manifestOf = (fetch: Fetch) => fetchManifest({ baseUrl: BASE, fetch });
+        const silent = `GET ${BASE} sent nothing for 30000 ms.`;
+        for (const [read, hang, message] of [
+          [list, never, why(30_000)],
+          [manifestOf, never, silent],
+          [manifestOf, stalled(""), silent],
+          [manifestOf, stalled(access.slice(0, 20)), silent],
+        ] as const) {
           const settled = vi.fn();
-          const hung = read(never).catch(settled);
+          const hung = read(hang).catch(settled);
           await vi.advanceTimersByTimeAsync(29_999);
           expect(settled).not.toHaveBeenCalled();
           await vi.advanceTimersByTimeAsync(1);
           await hung;
-          expect(settled.mock.lastCall?.[0]).toMatchObject({ message: why(30_000) });
+          expect(settled.mock.lastCall?.[0]).toMatchObject({ message });
 
           await read(async () => new Response(access));
           expect(vi.getTimerCount()).toBe(0);
         }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("reads a manifest that keeps arriving past 30 seconds, but not an access answer", async () => {
+      vi.useFakeTimers();
+      try {
+        const body = JSON.stringify({ ...catalog, name: "jöbs" });
+        /** The headers after 20 seconds, then a piece of the body every 20 seconds. */
+        const steady: Fetch = async (_, init) => {
+          await new Promise((resolve) => setTimeout(resolve, 20_000));
+          const bytes = new TextEncoder().encode(body);
+          let sent = 0;
+          return new Response(
+            new ReadableStream({
+              start: (controller) =>
+                init?.signal?.addEventListener("abort", () =>
+                  controller.error(init.signal?.reason),
+                ),
+              async pull(controller) {
+                await new Promise((resolve) => setTimeout(resolve, 20_000));
+                if (init?.signal?.aborted) return;
+                controller.enqueue(bytes.slice(sent, (sent += 100)));
+                if (sent >= bytes.length) controller.close();
+              },
+            }),
+          );
+        };
+        const read = fetchManifest({ baseUrl: BASE, fetch: steady });
+        const listed = expect(jobsOver(steady).list(ctx)).rejects.toThrow(why(30_000));
+        await vi.runAllTimersAsync();
+        await listed;
+        expect(await read).toEqual({ ...catalog, name: "jöbs" });
+        expect(vi.getTimerCount()).toBe(0);
       } finally {
         vi.useRealTimers();
       }

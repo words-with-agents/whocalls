@@ -49,7 +49,7 @@ export interface RemoteRegistryOptions<App> {
   timeoutMs?: number;
 }
 
-/** A `GET` whose limit covers the whole body, not only the headers. */
+/** A `GET` of JSON that a remote going silent, before the headers or in the body, cannot hang. */
 async function readJson(options: {
   url: string;
   base: string;
@@ -57,24 +57,44 @@ async function readJson(options: {
   headers(): RemoteHeaders | undefined | Promise<RemoteHeaders>;
   signal?: AbortSignal;
   timeoutMs: number;
+  /** What `timeoutMs` bounds: the whole answer, or each wait for the headers or the next chunk. */
+  bounds: "total" | "silence";
 }): Promise<unknown> {
   // `fetcher` on its own: the global fetch rejects a call with another `this` in browsers and Workers.
   const { base, fetcher, signal, timeoutMs } = options;
   const timeout = new AbortController();
   // Not `AbortSignal.timeout`, whose timer outlives an answer that came in time.
-  const timer = setTimeout(() => timeout.abort(), timeoutMs);
+  const start = () => setTimeout(() => timeout.abort(), timeoutMs);
+  let timer = start();
+  const restart = () => {
+    clearTimeout(timer);
+    timer = start();
+  };
   try {
     const response = await fetcher(options.url, {
       headers: await options.headers(),
       signal: signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal,
     });
     if (!response.ok) throw new Error(`GET ${base} answered ${response.status}.`);
-    return await response.json();
+    if (options.bounds === "total") return await response.json();
+    restart();
+    const watched = response.body?.pipeThrough(
+      new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+        transform(chunk, controller) {
+          restart();
+          controller.enqueue(chunk);
+        },
+      }),
+    );
+    return await new Response(watched).json();
   } catch (error) {
     if (!timeout.signal.aborted) throw error;
     throw new RemoteTimeout({
       code: "WHOCALLS_TIMEOUT",
-      why: `GET ${base} got no complete answer within ${timeoutMs} ms.`,
+      why:
+        options.bounds === "total"
+          ? `GET ${base} got no complete answer within ${timeoutMs} ms.`
+          : `GET ${base} sent nothing for ${timeoutMs} ms.`,
       fix: "Check that the remote is up, then try again.",
     });
   } finally {
@@ -82,7 +102,7 @@ async function readJson(options: {
   }
 }
 
-/** Reads `GET <base>`: the manifest `createRemoteRegistry` builds its operations from. It waits up to 30 seconds. */
+/** Reads `GET <base>`: the manifest `createRemoteRegistry` builds its operations from. It fails when 30 seconds pass with nothing received. */
 export async function fetchManifest(options: {
   baseUrl: string;
   fetch?: typeof globalThis.fetch;
@@ -96,6 +116,8 @@ export async function fetchManifest(options: {
     fetcher: options.fetch ?? globalThis.fetch,
     headers: () => options.headers,
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    // A manifest can be over 1 MB, so a slow link may need longer in total.
+    bounds: "silence",
   })) as HttpManifest;
 }
 
@@ -133,6 +155,7 @@ export function createRemoteRegistry<App = undefined>(
       signal: ctx.signal,
       // Before a `longRunning` call too: only its handler takes long, not this check.
       timeoutMs: ctx.timeoutMs ?? limit,
+      bounds: "total",
     })) as HttpAccess;
   }
 
