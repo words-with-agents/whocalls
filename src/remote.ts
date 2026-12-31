@@ -293,6 +293,10 @@ function operationOf<App>(entry: HttpManifestOperation): Operation<App> {
     openWorld: entry.openWorld,
     longRunning: entry.longRunning,
     approval: entry.approval && "person",
+    http:
+      entry.http && Number.isInteger(entry.http.maxBytes) && entry.http.maxBytes > 0
+        ? { maxBytes: entry.http.maxBytes }
+        : undefined,
     mcp: entry.mcp,
     cli: entry.cli,
     exclude: entry.exclude,

@@ -3,6 +3,7 @@ import { checkMcpToolList, fetchMcpToolList } from "is-mcp-ok";
 import * as v from "valibot";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { checkInterfaces } from "../src/check.ts";
+import { createHttpHandler } from "../src/http.ts";
 import {
   createRegistry,
   defineOperation,
@@ -12,6 +13,7 @@ import {
   type RegistryOptions,
 } from "../src/index.ts";
 import { createMcpServer, type JsonRpcResponse, type McpServer, type McpTool } from "../src/mcp.ts";
+import { createRemoteRegistry, fetchManifest } from "../src/remote.ts";
 import { createApp, type App } from "./example/app.ts";
 import { grantKey, operations, registry } from "./example/registry.ts";
 
@@ -831,7 +833,8 @@ describe("the body limit of fetch", () => {
       id: null,
       error: {
         code: -32600,
-        message: "Invalid Request: the body is larger than 4194304 bytes. Send a smaller input.",
+        message:
+          "Invalid Request: the body is larger than 4194304 bytes. Send a smaller input. Only the server's owner can raise this limit, with the maxBytes option of createMcpServer.",
       },
     });
   });
@@ -878,32 +881,94 @@ describe("the body limit of fetch", () => {
     });
   });
 
-  it("takes the host's maxBytes, whatever an operation's http.maxBytes says", async () => {
+  it("takes the host's maxBytes over the default", async () => {
     expect((await stream(limited(5 * MIB), pingOf(5 * MIB))).status).toBe(200);
     expect((await stream(limited(100), pingOf(101))).status).toBe(413);
+  });
+
+  /** One operation whose HTTP route takes `maxBytes`, reached over MCP as `mcp` says. */
+  const filesWith = (
+    maxBytes: number,
+    mcp: { tool: string; title: string } | { catalog: true } | { via: string },
+  ) => {
     const upload = defineOperation<App>()({
       name: "files.upload",
       kind: "read",
       description: "Read a file.",
       input: toStandardJsonSchema(v.object({ file: v.string() })),
-      http: { maxBytes: 8 * MIB },
-      mcp: { tool: "upload_file", title: "Upload a file" },
+      http: { maxBytes },
+      mcp,
       run: ({ file }) => file.length,
     });
-    const files = createRegistry([upload], {
+    const open = defineOperation<App>()({
+      name: "files.open",
+      kind: "read",
+      description: "Open a file.",
+      input: toStandardJsonSchema(v.object({})),
+      mcp: { tool: "open_file", title: "Open a file" },
+      run: () => "",
+    });
+    return createRegistry([upload, open], {
       name: "files",
       version: "1.0.0",
       callers: ["mcp", "http"],
     });
-    const message = JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { name: "upload_file", arguments: { file: "x".repeat(5 * MIB) } },
+  };
+  const direct = { tool: "upload_file", title: "Upload a file" };
+
+  it("takes an input that fills a larger http.maxBytes, as a tool and from the catalog", async () => {
+    const input = { file: "x".repeat(5 * MIB - '{"file":""}'.length) };
+    const callOf = (name: string, args: unknown) =>
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+    const tool = await stream(
+      limited(undefined, filesWith(5 * MIB, direct)),
+      callOf("upload_file", input),
+    );
+    const catalog = await stream(
+      limited(undefined, filesWith(5 * MIB, { catalog: true })),
+      callOf("run_read_operation", { name: "files.upload", input }),
+    );
+    const handler = createHttpHandler(filesWith(5 * MIB, direct), {
+      context: () => ({ app: createApp() }),
     });
-    expect((await stream(limited(undefined, files), message)).status).toBe(413);
-    const raised = await stream(limited(8 * MIB, files), message);
-    expect(resultOf(raised.body).structuredContent).toMatchObject({ ok: true, output: 5 * MIB });
+    const baseUrl = "http://flags.test/operations";
+    const fetch: typeof globalThis.fetch = (url, init) => handler.fetch(new Request(url, init));
+    const remote = createRemoteRegistry<App>({
+      manifest: await fetchManifest({ baseUrl, fetch }),
+      baseUrl,
+      fetch,
+      callers: ["mcp"],
+    });
+    const forwarded = await stream(limited(undefined, remote), callOf("upload_file", input));
+    expect(forwarded.status).toBe(200);
+    for (const { body } of [tool, catalog, forwarded]) {
+      expect(resultOf(body).structuredContent).toMatchObject({
+        ok: true,
+        output: input.file.length,
+      });
+    }
+  });
+
+  it.each([
+    ["a larger http.maxBytes plus 64 KiB", 5 * MIB, direct, undefined, 5 * MIB + CHUNK],
+    ["4 MiB with a smaller http.maxBytes", 1024, direct, undefined, 4 * MIB],
+    [
+      "4 MiB when MCP reaches the operation only through another",
+      5 * MIB,
+      { via: "files.open" },
+      undefined,
+      4 * MIB,
+    ],
+    ["the host's maxBytes over a larger http.maxBytes", 5 * MIB, direct, MIB, MIB],
+  ])("limits to %s", async (_, httpBytes, mcp, maxBytes, limit) => {
+    const server = limited(maxBytes, filesWith(httpBytes, mcp));
+    expect((await stream(server, pingOf(limit))).status).toBe(200);
+    expect((await stream(server, pingOf(limit + 1))).status).toBe(413);
   });
 
   it("answers a body that breaks off midway with a parse error", async () => {
