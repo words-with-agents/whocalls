@@ -112,7 +112,7 @@ export function createHttpHandler<App>(
       ),
     );
     if (found instanceof HostFailure)
-      return respond(found.result, failureStatus("WHOCALLS_HOST_FAILED"));
+      return respond(found.result, failureStatus(found.result.failure.code));
     if (accessOnly) {
       const access: HttpAccess = {
         operations: found.listed.map(({ name }) => ({ name })),
