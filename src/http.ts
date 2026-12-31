@@ -11,7 +11,7 @@ import {
   type HostContext,
 } from "./adapter.ts";
 import type { SurfaceEntry } from "./check.ts";
-import type { HttpManifest, HttpManifestOperation } from "./interfaces.ts";
+import type { HttpAccess, HttpManifest, HttpManifestOperation } from "./interfaces.ts";
 import type { Caller, Failure, Operation, Result } from "./operation.ts";
 import { partitionRegistry, type Registry } from "./registry.ts";
 
@@ -105,6 +105,13 @@ export function createHttpHandler<App>(
     );
     if (found instanceof HostFailure)
       return respond(found.result, failureStatus("WHOCALLS_HOST_FAILED"));
+    if (new URL(request.url).searchParams.get("view") === "access") {
+      const access: HttpAccess = {
+        operations: found.listed.map(({ name }) => ({ name })),
+        denied: found.denied.map(({ operation, needs }) => ({ name: operation.name, needs })),
+      };
+      return Response.json(access);
+    }
     const body: HttpManifest = {
       name: registry.options.name,
       version: registry.options.version,

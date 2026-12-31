@@ -730,7 +730,7 @@ Call `createRemoteRegistry` to build a `Registry` for CLI, MCP and checks from a
 
 Remote calls check unknown names and local exclusions before posting, while the server validates, authorizes and runs the POST. The remote registry never sends `confirmedByPerson`. The example signs operation and hash with a shared key, and production proofs should bind user and expiry. Remote hashes use submitted input while server hashes use validated input, so defaults or transforms can change them.
 
-Remote `headers` run on calls and manifest refreshes for `list` and `denied`. Calls time out after `30000` ms (except long-running calls, with context timeout winning) and return `WHOCALLS_REMOTE_FAILED` when unreachable. Transport and bad-response failures report `changed: "unknown"` for writes and `"no"` for reads.
+Remote `headers` run on calls and on the `GET /operations?view=access` that `list` and `denied` send, which returns only names and what denied entries need. Calls time out after `30000` ms (except long-running calls, with context timeout winning) and return `WHOCALLS_REMOTE_FAILED` when unreachable. Transport and bad-response failures report `changed: "unknown"` for writes and `"no"` for reads.
 
 Remote stubs omit formatters and `readOnlyWhen`, so a remote CLI may prompt before a destructive dry run. The server sees caller `http` by default, and remote read-only calls set `whocalls-read-only: 1`, which only narrows access.
 
