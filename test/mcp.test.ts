@@ -1,7 +1,7 @@
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import { checkMcpToolList, fetchMcpToolList } from "is-mcp-ok";
 import * as v from "valibot";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { checkInterfaces } from "../src/check.ts";
 import {
   createRegistry,
@@ -871,6 +871,181 @@ describe("stdio", () => {
     ]);
     await server.stdio(io);
     expect(resultOf(responses()[1]!)).toMatchObject({ isError: true });
+  });
+});
+
+describe("cancelling on stdio", () => {
+  /** A client that stays connected, and a `wait` tool whose calls the test ends one by one. */
+  function connect(
+    host: () => Partial<HostContext<null>> | Promise<HostContext<null>> = () => ({}),
+  ) {
+    const calls = new Map<string, { signal: AbortSignal; finish(): void }>();
+    const wait = defineOperation<null>()({
+      name: "job.wait",
+      kind: "write",
+      summary: "Wait.",
+      description: "Waits until the test ends it.",
+      input: toStandardJsonSchema(v.object({ call: v.string() })),
+      mcp: { tool: "wait", title: "Wait" },
+      longRunning: true,
+      report: (call) => `Waited for ${call}.`,
+      run: ({ call }, { signal }) =>
+        new Promise<string>((resolve) => {
+          calls.set(call, { signal, finish: () => resolve(call) });
+        }),
+    });
+    const server = createMcpServer(
+      createRegistry([wait], { name: "jobs", version: "1.0.0", callers: ["mcp"] }),
+      { context: async () => ({ app: null, ...(await host()) }) },
+    );
+    const input = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = input.writable.getWriter();
+    const answered: JsonRpcResponse[] = [];
+    const output = new WritableStream<Uint8Array>({
+      write(chunk) {
+        answered.push(JSON.parse(new TextDecoder().decode(chunk)) as JsonRpcResponse);
+      },
+    });
+    const closed = server.stdio({ input: input.readable, output });
+    const send = (...messages: Record<string, unknown>[]) =>
+      writer.write(
+        new TextEncoder().encode(
+          messages.map((message) => `${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`).join(""),
+        ),
+      );
+    const signal = (name: string) => calls.get(name)!.signal;
+    return {
+      answered,
+      calls,
+      send,
+      signal,
+      /** Starts a call and returns once its handler runs. */
+      async start(id: unknown, name: string, params: Record<string, unknown> = {}) {
+        await send(request(id, name, params));
+        await vi.waitFor(() => expect(calls.has(name)).toBe(true));
+      },
+      /** Returns once the server has read everything sent before it. */
+      async settle() {
+        await send({ id: "settle", method: "ping" });
+        await vi.waitFor(() => expect(answered.at(-1)?.id).toBe("settle"));
+        answered.pop();
+      },
+      async end() {
+        await writer.close();
+        await closed;
+      },
+    };
+  }
+
+  const request = (id: unknown, call: string, params: Record<string, unknown> = {}) => ({
+    id,
+    method: "tools/call",
+    params: { name: "wait", arguments: { call }, ...params },
+  });
+  const cancel = (requestId: unknown) => ({
+    method: "notifications/cancelled",
+    params: { requestId, reason: "The person pressed Escape" },
+  });
+
+  it.each([
+    ["an initialize revision", {}],
+    [MODERN, { _meta: { [VERSION_KEY]: MODERN, [CAPABILITIES_KEY]: {} } }],
+  ])("aborts only the named call and never answers it, in %s", async (_, params) => {
+    const client = connect();
+    await client.start(1, "number", params);
+    await client.start("1", "string", params);
+    await client.send(cancel(1));
+    await client.settle();
+    expect(client.signal("number").aborted).toBe(true);
+    expect(client.signal("number").reason).toMatchObject({ name: "AbortError" });
+    expect(client.signal("string").aborted).toBe(false);
+    // Both handlers ignore the signal and finish; only the call nobody cancelled is answered.
+    client.calls.get("number")!.finish();
+    client.calls.get("string")!.finish();
+    await client.end();
+    expect(client.answered.map(({ id }) => id)).toEqual(["1"]);
+  });
+
+  it("joins the cancel with the signal the host returns", async () => {
+    const host = new AbortController();
+    const client = connect(() => ({ signal: host.signal }));
+    await client.start(1, "cancelled");
+    await client.start(2, "stopped");
+    await client.send(cancel(1));
+    await client.settle();
+    expect(client.signal("cancelled").aborted).toBe(true);
+    expect(client.signal("stopped").aborted).toBe(false);
+    host.abort();
+    expect(client.signal("stopped").aborted).toBe(true);
+    client.calls.get("cancelled")!.finish();
+    client.calls.get("stopped")!.finish();
+    await client.end();
+    // The host stopped the second call, not the client, so the client still hears about it.
+    expect(client.answered.map(({ id }) => id)).toEqual([2]);
+  });
+
+  it("never starts a call cancelled while the host loads its context", async () => {
+    const client = connect();
+    await client.send(request(1, "early"), cancel(1), request(2, "next"));
+    await vi.waitFor(() => expect(client.calls.has("next")).toBe(true));
+    expect(client.calls.has("early")).toBe(false);
+    client.calls.get("next")!.finish();
+    await client.end();
+    expect(client.answered.map(({ id }) => id)).toEqual([2]);
+  });
+
+  it("ignores ids that are unknown, malformed or finished, and a cancelled initialize", async () => {
+    const client = connect();
+    await client.start(1, "first");
+    await client.send(
+      cancel(9),
+      cancel("1"),
+      cancel(null),
+      cancel([1]),
+      { method: "notifications/cancelled" },
+      { method: "notifications/cancelled", params: [1] },
+      { id: 8, method: "notifications/cancelled", params: { requestId: 1 } },
+      { id: 7, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {} } },
+      cancel(7),
+    );
+    await client.settle();
+    expect(client.signal("first").aborted).toBe(false);
+    client.calls.get("first")!.finish();
+    await vi.waitFor(() => expect(client.answered.map(({ id }) => id)).toEqual([8, 7, 1]));
+    await client.send(cancel(1));
+    await client.settle();
+    expect(client.signal("first").aborted).toBe(false);
+    await client.end();
+  });
+
+  it("cancels the running call of a reused id, and neither while two share it", async () => {
+    const client = connect();
+    await client.start(1, "first");
+    await client.start(1, "second");
+    await client.send(cancel(1));
+    await client.settle();
+    expect(client.signal("first").aborted).toBe(false);
+    expect(client.signal("second").aborted).toBe(false);
+    client.calls.get("first")!.finish();
+    await vi.waitFor(() => expect(client.answered).toHaveLength(1));
+    await client.send(cancel(1));
+    await client.settle();
+    expect(client.signal("first").aborted).toBe(false);
+    expect(client.signal("second").aborted).toBe(true);
+    client.calls.get("second")!.finish();
+    await client.end();
+    expect(client.answered).toHaveLength(1);
+  });
+
+  it("lets running calls finish and answer when the input ends", async () => {
+    const client = connect();
+    await client.start(1, "last");
+    const ended = client.end();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(client.signal("last").aborted).toBe(false);
+    client.calls.get("last")!.finish();
+    await ended;
+    expect(client.answered.map(({ id }) => id)).toEqual([1]);
   });
 });
 

@@ -89,6 +89,12 @@ interface Session {
   urlElicitation?: boolean;
 }
 
+/** Where a message came from: its HTTP request, or the signal that cancels a request on stdio. */
+interface Source {
+  request?: Request;
+  cancel?: AbortSignal;
+}
+
 /** How a call that needs a person's approval sends the approval URL to the client. */
 type ApprovalChannel = "input-required" | "elicitation-error" | "result";
 
@@ -136,8 +142,8 @@ export function createMcpServer<App>(
    * what each needs: a model that finds no tool for a job otherwise cannot tell a missing
    * permission from a missing feature.
    */
-  async function instructionsFor(request: Request | undefined): Promise<{ instructions?: string }> {
-    const deniedEntries = await deniedRegistry(registry, await contextOf(request), hasMcpEntry);
+  async function instructionsFor(source: Source): Promise<{ instructions?: string }> {
+    const deniedEntries = await deniedRegistry(registry, await contextOf(source), hasMcpEntry);
     const denied = deniedEntries.flatMap(({ operation, needs }) => {
       const entry = operation.mcp;
       if (!entry || "via" in entry) return [];
@@ -151,9 +157,14 @@ export function createMcpServer<App>(
     return parts.length > 0 ? { instructions: parts.join("\n\n") } : {};
   }
 
-  async function contextOf(request: Request | undefined): Promise<CallContext<App>> {
+  async function contextOf({ request, cancel }: Source): Promise<CallContext<App>> {
+    const host = await options.context(request);
     // Closing the response stream cancels an HTTP request in MCP, so the handler sees it.
-    return callContext(await options.context(request), "mcp", request?.signal);
+    if (!cancel) return callContext(host, "mcp", request?.signal);
+    // Cancelled while the host loaded its context: no answer goes out, so the call never starts.
+    cancel.throwIfAborted();
+    const signal = host.signal ? AbortSignal.any([host.signal, cancel]) : cancel;
+    return callContext({ ...host, signal }, "mcp", undefined);
   }
 
   /** The tools for `listed`, the operations `registry.list` returns, or all of them for the surface. */
@@ -253,7 +264,7 @@ export function createMcpServer<App>(
 
   async function callTool(
     params: Record<string, unknown>,
-    request: Request | undefined,
+    source: Source,
     approval: ApprovalChannel,
   ): Promise<Outcome> {
     const { name, arguments: args = {} } = params;
@@ -266,7 +277,7 @@ export function createMcpServer<App>(
     const target = op?.name ?? (typeof args.name === "string" ? args.name : "");
     // A throwing context or allow fails the call like any other failure, as on HTTP and the CLI.
     const outcome = await hostStep(target, async () =>
-      runTool(name, op, args, await contextOf(request), approval),
+      runTool(name, op, args, await contextOf(source), approval),
     );
     return outcome instanceof HostFailure ? answer(outcome.result, "result") : outcome;
   }
@@ -335,7 +346,7 @@ export function createMcpServer<App>(
   async function respond(
     message: unknown,
     session: Session,
-    request?: Request,
+    source: Source,
   ): Promise<JsonRpcResponse | undefined> {
     if (!isRecord(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
       return failure(null, {
@@ -344,7 +355,7 @@ export function createMcpServer<App>(
       });
     }
     const { id, method } = message;
-    // Notifications (initialized, cancelled) need no answer from a server that keeps no streams.
+    // A notification gets no answer. Only `stdio` acts on one, `notifications/cancelled`.
     if (id === undefined) return undefined;
     if (typeof id !== "string" && typeof id !== "number") {
       return failure(null, {
@@ -358,7 +369,7 @@ export function createMcpServer<App>(
 
     let outcome: Outcome;
     try {
-      outcome = await dispatch(method, params, session, request);
+      outcome = await dispatch(method, params, session, source);
     } catch {
       // Only tools/list and the instructions get here: a call turns a throwing host into a failed Result. The
       // message may hold secrets, so the client gets a plain JSON-RPC error.
@@ -375,7 +386,7 @@ export function createMcpServer<App>(
     method: string,
     params: Record<string, unknown>,
     session: Session,
-    request: Request | undefined,
+    source: Source,
   ): Promise<Outcome> {
     const meta = isRecord(params._meta) ? params._meta : undefined;
     const version = meta?.[META.version];
@@ -399,19 +410,19 @@ export function createMcpServer<App>(
               // The instructions say what this caller may not use, and a new deploy may change them.
               ttlMs: 0,
               cacheScope: "private",
-              ...(await instructionsFor(request)),
+              ...(await instructionsFor(source)),
               _meta: { [META.serverInfo]: serverInfo },
             },
           });
         case "tools/list":
           // The list depends on who asks, through allow and read-only mode.
           return complete({
-            result: { tools: await toolsFor(request), ttlMs: 0, cacheScope: "private" },
+            result: { tools: await toolsFor(source), ttlMs: 0, cacheScope: "private" },
           });
         case "tools/call": {
           const retried = isRecord(params.inputResponses);
           const channel = !retried && hasUrlElicitation(capabilities) ? "input-required" : "result";
-          return complete(await callTool(params, request, channel));
+          return complete(await callTool(params, source, channel));
         }
       }
       return methodNotFound(method);
@@ -430,18 +441,18 @@ export function createMcpServer<App>(
             protocolVersion: session.version,
             capabilities: { tools: {} },
             serverInfo,
-            ...(await instructionsFor(request)),
+            ...(await instructionsFor(source)),
           },
         };
       }
       case "ping":
         return { result: {} };
       case "tools/list":
-        return { result: { tools: await toolsFor(request) } };
+        return { result: { tools: await toolsFor(source) } };
       case "tools/call":
         return callTool(
           params,
-          request,
+          source,
           session.version === URL_ELICITATION_SINCE && session.urlElicitation
             ? "elicitation-error"
             : "result",
@@ -450,8 +461,8 @@ export function createMcpServer<App>(
     return methodNotFound(method);
   }
 
-  async function toolsFor(request: Request | undefined): Promise<McpTool[]> {
-    const ctx = await contextOf(request);
+  async function toolsFor(source: Source): Promise<McpTool[]> {
+    const ctx = await contextOf(source);
     return toolsOf(await registry.list(ctx), ctx.readOnly === true);
   }
 
@@ -491,12 +502,12 @@ export function createMcpServer<App>(
       }
       const refused = checkHeaders(message, request);
       if (refused) return json(400, failure(null, refused));
-      const response = await respond(message, {}, request);
+      const response = await respond(message, {}, { request });
       if (!response) return new Response(null, { status: 202 });
       return json(statusOf(response, protocolVersionOf(message) !== undefined), response);
     },
 
-    handle: (message, request) => respond(message, {}, request),
+    handle: (message, request) => respond(message, {}, { request }),
 
     async stdio(io) {
       const { input, output } = io ?? (await processStdio());
@@ -504,8 +515,31 @@ export function createMcpServer<App>(
       const encoder = new TextEncoder();
       const session: Session = {};
       const pending = new Set<Promise<void>>();
+      /** The requests the client can still cancel. */
+      const running = new Set<{ id: unknown; controller: AbortController }>();
       const send = async (response: JsonRpcResponse | undefined) => {
         if (response) await writer.write(encoder.encode(`${JSON.stringify(response)}\n`));
+      };
+      const cancelRequest = (params: unknown) => {
+        if (!isRecord(params)) return;
+        const [call, other] = [...running].filter(({ id }) => id === params.requestId);
+        // With two running under one id, the client's mistake, either could be the wrong one to stop.
+        if (!call || other) return;
+        running.delete(call);
+        call.controller.abort();
+      };
+      const serve = async (message: unknown) => {
+        // MCP does not let a client cancel `initialize`.
+        if (!isRecord(message) || message.id === undefined || message.method === "initialize") {
+          return send(await respond(message, session, {}));
+        }
+        const call = { id: message.id, controller: new AbortController() };
+        const cancel = call.controller.signal;
+        running.add(call);
+        const response = await respond(message, session, { cancel });
+        running.delete(call);
+        // MCP wants no response to a cancelled request, even when its handler finished anyway.
+        if (!cancel.aborted) await send(response);
       };
       // Requests run side by side, so a slow tool does not hold up the next message.
       const receive = (line: string) => {
@@ -517,6 +551,7 @@ export function createMcpServer<App>(
           // A broken line gets its error and the connection keeps going, as JSON-RPC asks.
           message = undefined;
         }
+        if (isCancellation(message)) return cancelRequest(message.params);
         const reply =
           message === undefined
             ? send(
@@ -529,7 +564,7 @@ export function createMcpServer<App>(
                     message: "Invalid Request: batches are not supported.",
                   }),
                 )
-              : respond(message, session).then(send);
+              : serve(message);
         pending.add(reply);
         void reply.finally(() => pending.delete(reply));
       };
@@ -646,6 +681,16 @@ function answer(result: Result, approval: ApprovalChannel, op?: Operation<never>
       ...(result.ok ? {} : { isError: true }),
     },
   };
+}
+
+/** A malformed one matches too, since MCP ignores it; with an `id` it is a request for an unknown method. */
+function isCancellation(message: unknown): message is { params?: unknown } {
+  return (
+    isRecord(message) &&
+    message.jsonrpc === "2.0" &&
+    message.id === undefined &&
+    message.method === "notifications/cancelled"
+  );
 }
 
 function failureText(result: Extract<Result, { ok: false }>): string {
