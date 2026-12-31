@@ -16,6 +16,12 @@ import {
   type Result,
   type ResultOf,
 } from "../src/index.ts";
+import { createClient } from "../src/client.ts";
+import { createCli } from "../src/cli.ts";
+import { createHttpHandler } from "../src/http.ts";
+import { createMcpServer } from "../src/mcp.ts";
+import { createRemoteRegistry, fetchManifest } from "../src/remote.ts";
+import { fakeIo } from "./fake-io.ts";
 import { createApp, type App, type Flag } from "./example/app.ts";
 import { grantKey, operations, registry } from "./example/registry.ts";
 
@@ -121,6 +127,137 @@ describe("registry.call, in pipeline order", () => {
       "state",
     ]);
     expect(result.failure.why).toMatch(/^flags\.set rejected its input: environment: /);
+  });
+
+  describe("3. with a list of wrong rows", () => {
+    const importing = createRegistry(
+      [
+        defineOperation<App>()({
+          name: "flags.import",
+          kind: "destructive",
+          description: "Replaces the flags with these rows.",
+          input: toStandardJsonSchema(
+            v.object({
+              rows: v.optional(v.array(v.string())),
+              groups: v.optional(v.record(v.string(), v.array(v.string()))),
+            }),
+          ),
+          run: () => null,
+          report: () => "Imported.",
+          mcp: { tool: "import_flags", title: "Import flags" },
+        }),
+      ],
+      { name: "importer", version: "1.0.0", callers: ["cli", "mcp", "http"] },
+    );
+    const rows = (count: number) => ({ rows: Array.from({ length: count }, () => 1) });
+    const app = createApp("operator");
+    const message = "Invalid type: Expected string but received 1";
+    const listed = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({ path: `rows.${i}`, message }));
+    const named = listed(100)
+      .map((issue) => `${issue.path}: ${issue.message}`)
+      .join("; ");
+    const first100 = {
+      code: "WHOCALLS_INVALID_INPUT",
+      why: `flags.import rejected its input: 5000 issues, of which these are the first 100: ${named}.`,
+      fix: "Correct each field in `issues` and call again.",
+      issues: listed(100),
+    };
+
+    it("reports all of 100 issues, without a total", async () => {
+      const result = failure(
+        await importing.call("flags.import" as string, rows(100), operator({ app })),
+      );
+      expect(result.failure).toEqual({
+        ...first100,
+        why: `flags.import rejected its input: ${named}.`,
+      });
+    });
+
+    it("says how many there are from 101 on", async () => {
+      const result = failure(
+        await importing.call("flags.import" as string, rows(101), operator({ app })),
+      );
+      expect(result.failure.issues).toEqual(listed(100));
+      expect(result.failure.why).toMatch(
+        /: 101 issues, of which these are the first 100: rows\.0: /,
+      );
+    });
+
+    it("gives HTTP, the client and a remote registry the first 100 and the total", async () => {
+      const handler = createHttpHandler(importing, { context: () => ({ app }) });
+      const base = "https://flags.example/operations";
+      const fetch = (input: string | URL | Request, init?: RequestInit) =>
+        handler.fetch(new Request(input, init));
+      const response = await fetch(`${base}/flags.import`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(rows(5000)),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ ok: false, failure: first100 });
+
+      const client = createClient<typeof importing>({ baseUrl: base, fetch });
+      // @ts-expect-error The rows are numbers on purpose.
+      expect(failure(await client.flags.import(rows(5000))).failure).toEqual(first100);
+
+      const remote = createRemoteRegistry({
+        baseUrl: base,
+        manifest: await fetchManifest({ baseUrl: base, fetch }),
+        callers: ["cli"],
+        fetch,
+      });
+      const forwarded = await remote.call("flags.import" as string, rows(5000), {
+        caller: "cli",
+        app: undefined,
+      });
+      expect(failure(forwarded).failure).toEqual(first100);
+    });
+
+    it("gives MCP the first 100 and the total, in the text and the structured content", async () => {
+      const server = createMcpServer(importing, { context: () => ({ app }) });
+      const response = await server.handle({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "import_flags", arguments: rows(5000) },
+      });
+      expect(response).toMatchObject({
+        result: {
+          isError: true,
+          content: [
+            {
+              text: `WHOCALLS_INVALID_INPUT: ${first100.why}\nfix: ${first100.fix}\nchanged: no`,
+            },
+          ],
+          structuredContent: { failure: first100 },
+        },
+      });
+    });
+
+    it.each([false, true])("tells the CLI the total, terminal: %s", async (tty) => {
+      const { io, stdout, stderr } = fakeIo({ tty, stdin: JSON.stringify(rows(5000)) });
+      const cli = createCli(importing, { context: () => ({ app }), io });
+      expect(await cli.run(["flags", "import", "--input", "-"])).toBe(2);
+      expect(stdout() + stderr()).toContain(
+        "5000 issues, of which these are the first 100: rows.0",
+      );
+      expect(stdout() + stderr()).not.toContain("rows.100:");
+    });
+
+    it("cuts a path the sender made very long, and keeps one of 1,000 characters", async () => {
+      const pathFor = async (key: string) => {
+        const input = { groups: { [key]: [1] } };
+        const result = failure(
+          await importing.call("flags.import" as string, input, operator({ app })),
+        );
+        expect(result.failure.why).toContain(`: ${result.failure.issues?.[0]?.path}: `);
+        return result.failure.issues?.[0]?.path;
+      };
+      const fits = "k".repeat(1000 - "groups..0".length);
+      expect(await pathFor(fits)).toBe(`groups.${fits}.0`);
+      expect(await pathFor("k".repeat(50_000))).toBe(`groups.${"k".repeat(993)}…`);
+    });
   });
 
   it("3 before 4: invalid input is reported before read-only", async () => {
