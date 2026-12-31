@@ -426,6 +426,21 @@ describe("running commands", () => {
     const read = harness();
     expect(await read.run("flags", "find", "--read-only")).toBe(0);
   });
+
+  it("ends once the audit writes of the command and its nested calls have landed", async () => {
+    const landed: string[] = [];
+    const cli = harness({
+      flags: createRegistry(operations, {
+        ...registry.options,
+        onCall: async ({ result }) => {
+          await new Promise((resolve) => setImmediate(resolve));
+          landed.push(result.operation);
+        },
+      }),
+    });
+    expect(await cli.run("flags", "set", ...checkoutInStaging, "--state", "off")).toBe(0);
+    expect(landed).toEqual(["notices.post", "flags.set"]);
+  });
 });
 
 describe("unknown commands and flags", () => {
