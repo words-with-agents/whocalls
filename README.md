@@ -591,7 +591,7 @@ export async function listFlags(): Promise<string[]> {
 
 ## Restrict writes
 
-Permissions control which callers may list or run operations. Registry `allow` runs first and short-circuits operation `allow` on refusal. Both return `true` or `{ needs }`, synchronously or asynchronously. `allow` may take as long as the call's time limit, and the handler then gets the whole limit for itself. Past it the call fails with `WHOCALLS_TIMEOUT` and the handler never runs. A list fails once `allow` holds it past the registry's `timeoutMs`. Without a limit, only a cancel ends the wait.
+Permissions control which callers may list or run operations. Registry `allow` runs first and short-circuits operation `allow` on refusal. Both return `true` or `{ needs }`, synchronously or asynchronously. `allow` may take as long as the call's time limit, and the handler then gets the whole limit for itself. Past it the call fails with `WHOCALLS_TIMEOUT` and the handler never runs. A list fails once `allow` holds it past the registry's `timeoutMs`. Without a limit, only a cancel ends the wait. If your permission lookup can take longer than a limit you set, raise that `timeoutMs`, since such a call fails even when the lookup would have allowed it.
 
 Calling `registry.list(ctx)` awaits permissions without input, while calls recheck with validated input. `search_operations` and CLI help for one group check only the operations that match, so an `allow` that throws for another operation does not fail them. Omitting `user` denies writes only if your host policy requires a signed-in user.
 

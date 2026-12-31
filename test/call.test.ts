@@ -1045,6 +1045,33 @@ describe("an allow that hangs", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("starts one timer, the handler's, when allow answers synchronously", async () => {
+    const timer = vi.spyOn(globalThis, "setTimeout");
+    const { registry, handler } = jobs(() => true);
+    expect(await registry.call("job.run", {}, ctx)).toMatchObject({ ok: true });
+    expect(handler).toHaveBeenCalledOnce();
+    expect(timer).toHaveBeenCalledOnce();
+  });
+
+  it("awaits a registry allow that is a thenable but no Promise, before the operation's", async () => {
+    const own = vi.fn(() => true as const);
+    const { registry, handler } = jobs(own);
+    const host = createRegistry(registry.operations, {
+      ...registry.options,
+      // SAFETY: a query builder is typed as a Promise and has only `then`.
+      allow: () =>
+        ({
+          // oxlint-disable-next-line unicorn/no-thenable
+          then: (done: (verdict: Verdict) => void) => done({ needs: "a role" }),
+        }) as unknown as Promise<Verdict>,
+    });
+    expect(await host.call("job.run", {}, ctx)).toMatchObject({
+      failure: { code: "WHOCALLS_NOT_ALLOWED", needs: "a role" },
+    });
+    expect(own).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
+  });
+
   it("waits for a slow allow when no limit is set", async () => {
     const { registry } = jobs(() => after(60_000), {});
     const result = registry.call("job.run", {}, ctx);
