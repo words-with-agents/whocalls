@@ -1,5 +1,5 @@
 // What the CLI, MCP and HTTP adapters share: the host's context, the failures an adapter makes
-// itself, and the rule for requests from a browser. The client and the remote registry share the
+// itself, the rule for requests from a browser, and the reading of a request body up to a limit. The client and the remote registry share the
 // reading of an HTTP answer.
 import {
   OperationError,
@@ -164,4 +164,31 @@ export function foreignOrigin(
     return undefined;
   }
   return origin;
+}
+
+/** The body as text, or `undefined` past `maxBytes`, counted before and while reading. */
+export async function readBody(request: Request, maxBytes: number): Promise<string | undefined> {
+  if (Number(request.headers.get("content-length")) > maxBytes) return undefined;
+  if (!request.body) return "";
+  const decoder = new TextDecoder();
+  let size = 0;
+  let text = "";
+  const reader = request.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      size += value.byteLength;
+      if (size > maxBytes) {
+        // Cancellation can wait for a request clone that the host reads after our response.
+        void reader.cancel().catch(() => {
+          // A cleanup failure cannot change the size already observed.
+        });
+        return undefined;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
