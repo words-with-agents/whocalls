@@ -547,7 +547,7 @@ function track(
   event: CallEvent,
   audit: AuditWrites,
   deadline: number,
-): Promise<void> {
+): Promise<void> | undefined {
   const { pending, queue } = audit;
   const nested = event.parent !== undefined;
   const landed = (async () => {
@@ -567,6 +567,15 @@ function track(
       }
     }
   })();
+  // A timeout cannot wait behind the hung writes that caused it.
+  if (
+    nested &&
+    queue.length &&
+    !event.result.ok &&
+    event.result.failure.code === "WHOCALLS_TIMEOUT"
+  ) {
+    return;
+  }
   const waited: Promise<void> = new Promise<void>((resolve) => {
     // `setTimeout` runs an infinite delay at once.
     const timer =

@@ -1213,15 +1213,16 @@ describe("onCall", () => {
         }
         expect(open).toHaveLength(8);
         await vi.advanceTimersByTimeAsync(10);
+        const outer = open.pop()!;
+        expect(outer.name).toBe("outer.run");
+        outer.land();
+        await done;
+        expect(failure(result()!).failure.code).toBe("WHOCALLS_TIMEOUT");
         expect(open).toHaveLength(8);
         open.shift()!.land();
         await settle();
         expect(open.at(-1)?.name).toBe("middle.run");
         for (const write of open) write.land();
-        await settle();
-        open.at(-1)!.land();
-        await done;
-        expect(failure(result()!).failure.code).toBe("WHOCALLS_TIMEOUT");
       });
 
       it("ends at the limit of the nested call that made it when the outermost has none", async () => {
