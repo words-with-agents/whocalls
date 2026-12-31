@@ -32,6 +32,15 @@ function setup(ctx: Partial<HostContext<App>> = {}, flags: Registry<App> = regis
   return { app, server };
 }
 
+/** Where `value` or anything inside it can still be changed. */
+function unfrozenPaths(value: unknown, path = "$"): string[] {
+  if (value === null || typeof value !== "object") return [];
+  const inside = Object.entries(value).flatMap(([key, item]) =>
+    unfrozenPaths(item, `${path}.${key}`),
+  );
+  return Object.isFrozen(value) ? inside : [path, ...inside];
+}
+
 function post(server: McpServer, body: unknown, headers: Record<string, string> = {}) {
   return server.fetch(
     new Request(URL_, {
@@ -385,14 +394,24 @@ describe("tools/list", () => {
 
     const first = await listTools(server);
     const second = await listTools(server);
-    server.surface();
+    const other = createMcpServer(reg, { context: () => ({ app: undefined }) });
+    const [shared] = await listTools(other);
+    const surfaces = [server.surface(), other.surface()];
 
     expect(first[0]?.inputSchema.properties).toStrictEqual(rawInput.properties);
     expect(inputCalls).toBe(1);
     expect(outputCalls).toBe(1);
     expect(first[0]).toBe(second[0]);
-    expect(Object.isFrozen(first[0])).toBe(true);
-    expect(Object.isFrozen(first[0]?.inputSchema.properties)).toBe(true);
+    expect(first[0]?.annotations).toEqual({ title: "Get item", readOnlyHint: true });
+    expect(first[0]?.outputSchema?.oneOf).toHaveLength(2);
+    expect(unfrozenPaths(first[0])).toEqual([]);
+    expect(unfrozenPaths(shared)).toEqual([]);
+    expect(shared?.inputSchema).toBe(first[0]?.inputSchema);
+    expect(shared?.outputSchema).toBe(first[0]?.outputSchema);
+    for (const [entry] of surfaces) {
+      expect(entry?.tool).toBeDefined();
+      expect(unfrozenPaths(entry?.tool)).toEqual([]);
+    }
     // Caching clones before freezing so caller-owned schema objects stay untouched.
     expect(Object.isFrozen(rawInput)).toBe(false);
     expect(Object.isFrozen(rawOutput)).toBe(false);

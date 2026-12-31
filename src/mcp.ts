@@ -107,7 +107,10 @@ export function createMcpServer<App>(
     // Converted once here too, so an input that is not an object fails at startup, not at tools/list.
     if ("tool" in op.mcp) {
       tools.set(op.mcp.tool, op);
-      toolEntries.set(op, freezeJson(buildTool(op, op.mcp)));
+      const tool = buildTool(op, op.mcp);
+      // The schemas are cached already frozen, so every server over these operations shares them.
+      Object.freeze(tool.annotations);
+      toolEntries.set(op, Object.freeze(tool));
     } else {
       inputSchemaOf(op);
     }
