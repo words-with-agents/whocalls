@@ -2,7 +2,7 @@
 // get the same contract; validation, `allow`, approval and the handlers stay on the remote side.
 import { READ_ONLY_HEADER, refusal, resultOf } from "./adapter.ts";
 import type { HttpAccess, HttpManifest, HttpManifestOperation } from "./interfaces.ts";
-import type { CallContext, Caller, Failure, Operation, Result } from "./operation.ts";
+import type { CallContext, Caller, Failure, Operation, Result, Verdict } from "./operation.ts";
 import {
   closest,
   exclusionOf,
@@ -17,7 +17,7 @@ type RemoteHeaders = Headers | Record<string, string>;
 /** What the `headers` function of a remote registry gets: who calls, and for a call, what it sends. */
 export interface RemoteRequest<App> {
   ctx: CallContext<App>;
-  /** Set for a call, unset when the registry asks what the caller may use, for `list` or `denied`. */
+  /** Set for a call, unset when the registry asks what the caller may use. */
   call?: {
     operation: string;
     input: unknown;
@@ -77,9 +77,10 @@ export function createRemoteRegistry<App = undefined>(
     return headers;
   }
 
-  async function accessFor(ctx: CallContext<App>): Promise<HttpAccess> {
+  async function accessFor(ctx: CallContext<App>, name?: string): Promise<HttpAccess> {
+    const only = name === undefined ? "" : `&operation=${encodeURIComponent(name)}`;
     // The definitions are here already, so only the decisions travel.
-    const response = await fetcher(`${base}?view=access`, {
+    const response = await fetcher(`${base}?view=access${only}`, {
       headers: await headersFor({ ctx }),
       signal: ctx.signal,
     });
@@ -167,6 +168,14 @@ export function createRemoteRegistry<App = undefined>(
     return { listed, denied };
   }
 
+  async function check(ctx: CallContext<App>, op: Operation<App>): Promise<Verdict | undefined> {
+    if (exclusionOf(op, ctx.caller) !== undefined) return undefined;
+    const access = await accessFor(ctx, op.name);
+    if (access.operations.some(({ name }) => name === op.name)) return true;
+    const hit = access.denied.find(({ name }) => name === op.name);
+    return hit && { needs: hit.needs };
+  }
+
   const registry: Registry<App> = {
     operations,
     options: {
@@ -184,7 +193,7 @@ export function createRemoteRegistry<App = undefined>(
     },
     get: (name) => byName.get(name),
   };
-  registerRegistryAccess(registry, { partition });
+  registerRegistryAccess(registry, { partition, check });
   return registry;
 }
 

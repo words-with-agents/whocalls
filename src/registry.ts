@@ -203,6 +203,11 @@ export async function checkRegistryAccess<App>(
   return hit ? { needs: hit.needs } : undefined;
 }
 
+// The sender picks how many values are wrong and how long a record's keys are, and each issue repeats
+// its whole path, so without both limits a small input gets an answer hundreds of times its size.
+const MAX_ISSUES = 100;
+const MAX_PATH = 1000;
+
 export function createRegistry<const Ops extends readonly Operation[]>(
   operations: Ops,
   options: RegistryOptions<AppOf<Ops>>,
@@ -281,15 +286,19 @@ export function createRegistry<const Ops extends readonly Operation[]>(
 
     const validation = await op.input["~standard"].validate(input);
     if (validation.issues) {
-      const issues = validation.issues.map((issue) => ({
-        path: (issue.path ?? [])
+      const total = validation.issues.length;
+      const issues = validation.issues.slice(0, MAX_ISSUES).map((issue) => {
+        const path = (issue.path ?? [])
           .map((segment) => String(typeof segment === "object" ? segment.key : segment))
-          .join("."),
-        message: issue.message,
-      }));
+          .join(".");
+        return {
+          path: path.length > MAX_PATH ? `${path.slice(0, MAX_PATH)}…` : path,
+          message: issue.message,
+        };
+      });
       return fail("no", {
         code: "WHOCALLS_INVALID_INPUT",
-        why: `${name} rejected its input: ${issues.map((i) => (i.path ? `${i.path}: ${i.message}` : i.message)).join("; ")}.`,
+        why: `${name} rejected its input: ${total > MAX_ISSUES ? `${total} issues, of which these are the first ${MAX_ISSUES}: ` : ""}${issues.map((i) => (i.path ? `${i.path}: ${i.message}` : i.message)).join("; ")}.`,
         fix: "Correct each field in `issues` and call again.",
         issues,
       });

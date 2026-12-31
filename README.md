@@ -730,7 +730,7 @@ Call `createRemoteRegistry` to build a `Registry` for CLI, MCP and checks from a
 
 Remote calls check unknown names and local exclusions before posting, while the server validates, authorizes and runs the POST. The remote registry never sends `confirmedByPerson`. The example signs operation and hash with a shared key, and production proofs should bind user and expiry. Remote hashes use submitted input while server hashes use validated input, so defaults or transforms can change them.
 
-Remote `headers` run on calls and on the `GET /operations?view=access` that `list` and `denied` send, which returns only names and what denied entries need. Calls time out after `30000` ms (except long-running calls, with context timeout winning) and return `WHOCALLS_REMOTE_FAILED` when unreachable. Transport and bad-response failures report `changed: "unknown"` for writes and `"no"` for reads.
+Remote `headers` run on calls and on the `GET /operations?view=access` that `list` and `denied` send, which returns only names and what denied entries need. An MCP catalog call or description adds `&operation=<name>`, so the server checks that operation alone. Calls time out after `30000` ms (except long-running calls, with context timeout winning) and return `WHOCALLS_REMOTE_FAILED` when unreachable. Transport and bad-response failures report `changed: "unknown"` for writes and `"no"` for reads.
 
 Remote stubs omit formatters and `readOnlyWhen`, so a remote CLI may prompt before a destructive dry run. The server sees caller `http` by default, and remote read-only calls set `whocalls-read-only: 1`, which only narrows access.
 
@@ -1065,7 +1065,7 @@ Rejections before `run` report `changed: "no"`. A write that throws or times out
 | ---------------------------- | ----------- | ------------- | -------------------------------------------------------------------------------------------------------------------- |
 | `WHOCALLS_UNKNOWN_OPERATION` | 404         | 2             | Unknown operation name (unmatched CLI command). Fix lists closest names unless `unknown` explains it.                |
 | `WHOCALLS_EXCLUDED`          | 404         | 2             | Caller is excluded (unmatched CLI command). `why` gives the reason.                                                  |
-| `WHOCALLS_INVALID_INPUT`     | 400         | 2             | Validation failed. `issues` lists paths and messages.                                                                |
+| `WHOCALLS_INVALID_INPUT`     | 400         | 2             | Validation failed. `issues` lists the first 100 paths and messages, and `why` gives the total when there are more.   |
 | `WHOCALLS_READ_ONLY`         | 403         | 1             | Requested input writes in read-only mode.                                                                            |
 | `WHOCALLS_NOT_ALLOWED`       | 403         | 1             | Permission hook refused. `needs` says what is missing.                                                               |
 | `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | Approval missing. Optional `approvalUrl` points to the approval page.                                                |

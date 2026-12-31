@@ -441,6 +441,18 @@ describe("a remote registry", () => {
     for (const fail of [
       () => Promise.reject(new TypeError("fetch failed with token sk-123")),
       async () => new Response("Unauthorized", { status: 401 }),
+      // The connection drops halfway through the answer.
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode('{"operations":[{"name":"flags.export"}'),
+              );
+              controller.error(new TypeError("terminated sk-123"));
+            },
+          }),
+        ),
     ]) {
       const handler = remoteHost(createApp());
       const sent: string[] = [];
@@ -504,5 +516,160 @@ describe("a remote registry", () => {
     expect(response).toMatchObject({ result: { structuredContent: { ok: true } } });
     expect(bytes).toBeGreaterThan(0);
     expect(bytes).toBeLessThan(full / 10);
+  });
+
+  describe("one catalog operation among many", () => {
+    /** 50 catalog operations; `strip` drops `operation`, so the server answers with the full view. */
+    async function catalog(strip = false) {
+      const checks: string[] = [];
+      const sent: { url: URL; readOnly: string | null; signal: AbortSignal | null | undefined }[] =
+        [];
+      const denied = new Set<string>();
+      const throwing = new Set<string>();
+      const many = createRegistry(
+        Array.from({ length: 50 }, (_, i) => ({
+          ...operations[0],
+          name: `flags.find${i}`,
+          mcp: { catalog: true as const },
+          cli: undefined,
+          ...(i === 6 ? { kind: "write" as const, report: () => "Wrote." } : {}),
+          ...(i === 9 ? { exclude: { http: "Only in the app." } } : {}),
+        })),
+        {
+          name: "flags",
+          version: "1.0.0",
+          callers: ["mcp", "http"],
+          allow: async (_, op) => {
+            checks.push(op.name);
+            if (throwing.has(op.name)) throw new Error("db password hunter2");
+            return denied.has(op.name) ? { needs: "the beta" } : true;
+          },
+        },
+      );
+      const app = createApp();
+      const handler = createHttpHandler(many, { context: () => ({ app }) });
+      const definitions: HttpManifest = {
+        name: "flags",
+        version: "1.0.0",
+        operations: many.operations.map(({ name, kind, summary, description }) => ({
+          name,
+          kind,
+          summary,
+          description,
+          inputSchema: { type: "object" },
+          mcp: { catalog: true },
+        })),
+        denied: [],
+      };
+      const abort = new AbortController();
+      const server = (readOnly = false) =>
+        createMcpServer(
+          createRemoteRegistry({
+            manifest: definitions,
+            baseUrl: BASE,
+            callers: ["mcp"],
+            fetch: (input, init) => {
+              const request = new Request(input, init);
+              const url = new URL(request.url);
+              sent.push({
+                url,
+                readOnly: request.headers.get("whocalls-read-only"),
+                signal: init?.signal,
+              });
+              if (strip) url.searchParams.delete("operation");
+              return handler.fetch(new Request(url, request));
+            },
+          }),
+          { context: () => ({ app: undefined, readOnly, signal: abort.signal }) },
+        );
+      const ask = async (tool: string, name: string, readOnly?: boolean) => {
+        checks.length = 0;
+        sent.length = 0;
+        const response = await server(readOnly).handle({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: tool, arguments: { name, input: { environment: "staging" } } },
+        });
+        return JSON.stringify(withoutDuration(response));
+      };
+      return { ask, checks, sent, denied, throwing, signal: abort.signal };
+    }
+
+    it("checks that operation alone, before the call and in it", async () => {
+      const { ask, checks, sent, signal } = await catalog();
+      expect(await ask("run_read_operation", "flags.find7")).toContain('"ok":true');
+      expect(checks).toEqual(["flags.find7", "flags.find7"]);
+      expect(sent.map(({ url }) => url.pathname + url.search)).toEqual([
+        "/operations?view=access&operation=flags.find7",
+        "/operations/flags.find7",
+      ]);
+      expect(sent[0]?.signal).toBe(signal);
+
+      expect(await ask("describe_operation", "flags.find7", true)).toContain("inputSchema");
+      expect(checks).toEqual(["flags.find7"]);
+      expect(sent.map(({ readOnly }) => readOnly)).toEqual(["1"]);
+    });
+
+    it("gives a denied, hidden, unknown or failing operation the answer the full view gives", async () => {
+      const narrowed = await catalog();
+      const older = await catalog(true);
+      for (const { denied } of [narrowed, older]) denied.add("flags.find7");
+      for (const [name, answer] of [
+        ["flags.find5", "flags.find5"],
+        ["flags.find7", "It needs the beta."],
+        ["flags.find9", "WHOCALLS_NOT_IN_CATALOG"],
+        ["flags.nope", "WHOCALLS_NOT_IN_CATALOG"],
+        ["flags.find8", "WHOCALLS_HOST_FAILED"],
+      ] as const) {
+        if (name === "flags.find8") {
+          for (const { throwing } of [narrowed, older]) throwing.add(name);
+        }
+        for (const tool of ["run_read_operation", "run_write_operation", "describe_operation"]) {
+          const text = await narrowed.ask(tool, name);
+          expect(text).toContain(answer);
+          expect(text).not.toContain("hunter2");
+          expect(text).toEqual(await older.ask(tool, name));
+        }
+      }
+    });
+  });
+
+  it("reads the named entry when an older server answers with the full view", async () => {
+    const sent: string[] = [];
+    const stub = (name: string) => ({
+      ...manifest.operations[1]!,
+      name,
+      mcp: { catalog: true as const },
+    });
+    const server = createMcpServer(
+      createRemoteRegistry({
+        manifest: { ...manifest, operations: ["jobs.a", "jobs.b", "jobs.c", "jobs.é&x"].map(stub) },
+        baseUrl: BASE,
+        callers: ["mcp"],
+        fetch: async (input) => {
+          sent.push(new Request(input).url);
+          return Response.json({
+            operations: [{ name: "jobs.a" }, { name: "jobs.é&x" }],
+            denied: [{ name: "jobs.b", needs: "the beta" }],
+          });
+        },
+      }),
+      { context: () => ({ app: undefined }) },
+    );
+    const describeOne = async (name: string) =>
+      JSON.stringify(
+        await server.handle({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "describe_operation", arguments: { name } },
+        }),
+      );
+    expect(await describeOne("jobs.a")).toContain("inputSchema");
+    expect(await describeOne("jobs.b")).toContain("It needs the beta.");
+    expect(await describeOne("jobs.c")).toContain("WHOCALLS_NOT_IN_CATALOG");
+    expect(await describeOne("jobs.é&x")).toContain("inputSchema");
+    expect(sent.at(-1)).toBe(`${BASE}?view=access&operation=jobs.%C3%A9%26x`);
   });
 });
