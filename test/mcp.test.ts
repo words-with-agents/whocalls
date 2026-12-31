@@ -3,6 +3,7 @@ import { checkMcpToolList, fetchMcpToolList } from "is-mcp-ok";
 import * as v from "valibot";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { checkInterfaces } from "../src/check.ts";
+import { createHttpHandler } from "../src/http.ts";
 import {
   createRegistry,
   defineOperation,
@@ -12,6 +13,7 @@ import {
   type RegistryOptions,
 } from "../src/index.ts";
 import { createMcpServer, type JsonRpcResponse, type McpServer, type McpTool } from "../src/mcp.ts";
+import { createRemoteRegistry, fetchManifest } from "../src/remote.ts";
 import { createApp, type App } from "./example/app.ts";
 import { grantKey, operations, registry } from "./example/registry.ts";
 
@@ -931,7 +933,20 @@ describe("the body limit of fetch", () => {
       limited(undefined, filesWith(5 * MIB, { catalog: true })),
       callOf("run_read_operation", { name: "files.upload", input }),
     );
-    for (const { body } of [tool, catalog]) {
+    const handler = createHttpHandler(filesWith(5 * MIB, direct), {
+      context: () => ({ app: createApp() }),
+    });
+    const baseUrl = "http://flags.test/operations";
+    const fetch: typeof globalThis.fetch = (url, init) => handler.fetch(new Request(url, init));
+    const remote = createRemoteRegistry<App>({
+      manifest: await fetchManifest({ baseUrl, fetch }),
+      baseUrl,
+      fetch,
+      callers: ["mcp"],
+    });
+    const forwarded = await stream(limited(undefined, remote), callOf("upload_file", input));
+    expect(forwarded.status).toBe(200);
+    for (const { body } of [tool, catalog, forwarded]) {
       expect(resultOf(body).structuredContent).toMatchObject({
         ok: true,
         output: input.file.length,
