@@ -482,6 +482,23 @@ describe("a remote registry", () => {
       await expect(listed).rejects.toBe(reason);
     });
 
+    it("stops waiting for headers and never sends the expired request", async () => {
+      const headers = Promise.withResolvers<Headers>();
+      const fetch = vi.fn<Fetch>();
+      const jobs = createRemoteRegistry({
+        manifest,
+        baseUrl: BASE,
+        callers: ["cli"],
+        fetch,
+        headers: () => headers.promise,
+        timeoutMs: 10,
+      });
+      await expect(jobs.list(ctx)).rejects.toThrow(why(10));
+      headers.resolve(new Headers());
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
     it("waits 30 seconds by default, for the manifest too, and leaves no timer behind", async () => {
       vi.useFakeTimers();
       try {
@@ -490,6 +507,15 @@ describe("a remote registry", () => {
         const silent = `GET ${BASE} sent nothing for 30000 ms.`;
         for (const [read, hang, message] of [
           [list, never, why(30_000)],
+          [
+            list,
+            async () => {
+              await new Promise((resolve) => setTimeout(resolve, 30_001));
+              return new Response(access);
+            },
+            why(30_000),
+          ],
+          [manifestOf, async () => new Response(new ReadableStream()), silent],
           [manifestOf, never, silent],
           [manifestOf, stalled(""), silent],
           [manifestOf, stalled(access.slice(0, 20)), silent],
@@ -498,6 +524,8 @@ describe("a remote registry", () => {
           const hung = read(hang).catch(settled);
           await vi.advanceTimersByTimeAsync(29_999);
           expect(settled).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          expect(settled).toHaveBeenCalledOnce();
           await vi.advanceTimersByTimeAsync(1);
           await hung;
           expect(settled.mock.lastCall?.[0]).toMatchObject({ message });

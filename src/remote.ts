@@ -63,6 +63,12 @@ async function readJson(options: {
   // `fetcher` on its own: the global fetch rejects a call with another `this` in browsers and Workers.
   const { base, fetcher, signal, timeoutMs } = options;
   const timeout = new AbortController();
+  const combined = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+  combined.throwIfAborted();
+  // An injected fetch or a pending headers callback may never respond to cancellation.
+  const stopped = Promise.withResolvers<never>();
+  const stop = () => stopped.reject(combined.reason);
+  combined.addEventListener("abort", stop);
   // Not `AbortSignal.timeout`, whose timer outlives an answer that came in time.
   const start = () => setTimeout(() => timeout.abort(), timeoutMs);
   let timer = start();
@@ -70,11 +76,11 @@ async function readJson(options: {
     clearTimeout(timer);
     timer = start();
   };
-  try {
-    const response = await fetcher(options.url, {
-      headers: await options.headers(),
-      signal: signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal,
-    });
+  async function read(): Promise<unknown> {
+    const headers = await options.headers();
+    combined.throwIfAborted();
+    const response = await fetcher(options.url, { headers, signal: combined });
+    combined.throwIfAborted();
     if (!response.ok) throw new Error(`GET ${base} answered ${response.status}.`);
     if (options.bounds === "total") return await response.json();
     restart();
@@ -85,8 +91,12 @@ async function readJson(options: {
           controller.enqueue(chunk);
         },
       }),
+      { signal: combined },
     );
-    return await new Response(watched).json();
+    return new Response(watched).json();
+  }
+  try {
+    return await Promise.race([read(), stopped.promise]);
   } catch (error) {
     if (!timeout.signal.aborted) throw error;
     throw new RemoteTimeout({
@@ -98,6 +108,7 @@ async function readJson(options: {
       fix: "Check that the remote is up, then try again.",
     });
   } finally {
+    combined.removeEventListener("abort", stop);
     clearTimeout(timer);
   }
 }
