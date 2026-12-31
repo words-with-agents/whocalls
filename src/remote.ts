@@ -82,12 +82,11 @@ async function readJson(options: {
     const response = await fetcher(options.url, { headers, signal: combined });
     combined.throwIfAborted();
     if (!response.ok) throw new Error(`GET ${base} answered ${response.status}.`);
-    if (options.bounds === "total") return await response.json();
-    restart();
+    if (options.bounds === "silence") restart();
     const watched = response.body?.pipeThrough(
       new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
         transform(chunk, controller) {
-          restart();
+          if (options.bounds === "silence") restart();
           controller.enqueue(chunk);
         },
       }),

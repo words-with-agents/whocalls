@@ -504,6 +504,7 @@ describe("a remote registry", () => {
       try {
         const list = (fetch: Fetch) => jobsOver(fetch).list(ctx);
         const manifestOf = (fetch: Fetch) => fetchManifest({ baseUrl: BASE, fetch });
+        const cancel = vi.fn();
         const silent = `Remote manifest sent nothing for 30000 ms.`;
         for (const [read, hang, message] of [
           [list, never, why(30_000)],
@@ -516,6 +517,7 @@ describe("a remote registry", () => {
             why(30_000),
           ],
           [manifestOf, async () => new Response(new ReadableStream()), silent],
+          [list, async () => new Response(new ReadableStream({ cancel })), why(30_000)],
           [manifestOf, never, silent],
           [manifestOf, stalled(""), silent],
           [manifestOf, stalled(access.slice(0, 20)), silent],
@@ -533,6 +535,7 @@ describe("a remote registry", () => {
           await read(async () => new Response(access));
           expect(vi.getTimerCount()).toBe(0);
         }
+        expect(cancel).toHaveBeenCalledOnce();
       } finally {
         vi.useRealTimers();
       }
