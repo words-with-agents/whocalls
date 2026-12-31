@@ -1043,6 +1043,13 @@ describe("cancelling on stdio", () => {
     expect(client.answered).toEqual([]);
   });
 
+  it("keeps the invalid request error when a cancellation also has a null id", async () => {
+    const client = connect();
+    await client.send({ id: null, method: "ping" }, cancel(null));
+    await client.end();
+    expect(client.answered).toMatchObject([{ id: null, error: { code: -32600 } }]);
+  });
+
   it("ignores ids that are unknown, malformed or finished, and a cancelled initialize", async () => {
     const client = connect();
     await client.start(1, "first");

@@ -340,10 +340,12 @@ export function createRegistry<const Ops extends readonly Operation[]>(
       };
       if (cancelled()) return fail("no", cancelledFailure(name));
       const verdict = await options.approval?.check(request);
+      if (cancelled()) return fail("no", cancelledFailure(name));
       // `OperationError` holds the rule for a host's own `status`, here as for a handler's failure.
       if (typeof verdict === "object") return fail("no", new OperationError(verdict).failure);
       if (verdict !== true) {
         const approvalUrl = await options.approval?.url?.(request);
+        if (cancelled()) return fail("no", cancelledFailure(name));
         return fail("no", {
           code: "WHOCALLS_APPROVAL_REQUIRED",
           why: `${name} needs a person's approval for this input.`,

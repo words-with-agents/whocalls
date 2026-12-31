@@ -351,7 +351,7 @@ export function createMcpServer<App>(
     const { id, method } = message;
     // A notification gets no answer. Only `stdio` acts on one, `notifications/cancelled`.
     if (id === undefined) return undefined;
-    if (typeof id !== "string" && typeof id !== "number") {
+    if (!isJsonRpcId(id)) {
       return failure(null, {
         code: INVALID_REQUEST,
         message: "Invalid Request: id must be a string or a number.",
@@ -510,7 +510,7 @@ export function createMcpServer<App>(
       const session: Session = {};
       const pending = new Set<Promise<void>>();
       /** The requests the client can still cancel. */
-      const running = new Set<{ id: unknown; controller: AbortController }>();
+      const running = new Set<{ id: JsonRpcId; controller: AbortController }>();
       const send = async (response: JsonRpcResponse | undefined) => {
         if (response) await writer.write(encoder.encode(`${JSON.stringify(response)}\n`));
       };
@@ -524,7 +524,7 @@ export function createMcpServer<App>(
       };
       const serve = async (message: unknown) => {
         // MCP does not let a client cancel `initialize`.
-        if (!isRecord(message) || message.id === undefined || message.method === "initialize") {
+        if (!isRecord(message) || !isJsonRpcId(message.id) || message.method === "initialize") {
           return send(await respond(message, session, {}));
         }
         const call = { id: message.id, controller: new AbortController() };
@@ -675,6 +675,10 @@ function answer(result: Result, approval: ApprovalChannel, op?: Operation<never>
       ...(result.ok ? {} : { isError: true }),
     },
   };
+}
+
+function isJsonRpcId(id: unknown): id is JsonRpcId {
+  return typeof id === "string" || typeof id === "number";
 }
 
 /** A malformed one matches too, since MCP ignores it; with an `id` it is a request for an unknown method. */

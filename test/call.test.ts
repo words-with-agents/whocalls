@@ -512,14 +512,14 @@ describe("running handlers", () => {
   const ctx = { caller: "cli", app: undefined };
 
   /** A write behind an async `allow` and a single-use approval, each of which can cancel the call. */
-  function gated(cancelDuring?: "allow" | "hash" | "approval") {
+  function gated(cancelDuring?: "allow" | "hash" | "approval" | "refusal") {
     const controller = new AbortController();
     const run = vi.fn(async () => null);
     const onCall = vi.fn<(event: CallEvent) => void>();
     const check = vi.fn(async () => {
       await Promise.resolve();
-      if (cancelDuring === "approval") controller.abort();
-      return true;
+      if (cancelDuring === "approval" || cancelDuring === "refusal") controller.abort();
+      return cancelDuring !== "refusal";
     });
     const operation = defineOperation<null>()({
       name: "job.run",
@@ -555,6 +555,7 @@ describe("running handlers", () => {
     ["allow", 0],
     ["hash", 0],
     ["approval", 1],
+    ["refusal", 1],
   ] as const)("7. never runs a write cancelled during %s", async (step, checks) => {
     const { start, run, check, onCall } = gated(step);
     const result = failure(await start());
