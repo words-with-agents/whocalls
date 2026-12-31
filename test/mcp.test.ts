@@ -783,6 +783,120 @@ describe("JSON-RPC errors", () => {
   });
 });
 
+describe("the body limit of fetch", () => {
+  const MIB = 1024 * 1024;
+  const CHUNK = 64 * 1024;
+  const ping = '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":""}}';
+  const pingOf = (bytes: number) => ping.replace('""', `"${"x".repeat(bytes - ping.length)}"`);
+
+  /** Sends `text` in chunks nobody pulls ahead of the server, and counts what the server took. */
+  async function stream(server: McpServer, text: string, headers: Record<string, string> = {}) {
+    const bytes = new TextEncoder().encode(text);
+    const seen = { read: 0, cancelled: false };
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (seen.read === bytes.length) return controller.close();
+          const chunk = bytes.subarray(seen.read, seen.read + CHUNK);
+          seen.read += chunk.length;
+          controller.enqueue(chunk);
+        },
+        cancel() {
+          seen.cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const response = await server.fetch(
+      new Request(URL_, { method: "POST", headers, body, duplex: "half" } as RequestInit),
+    );
+    return {
+      ...seen,
+      status: response.status,
+      body: (await response.json()) as JsonRpcResponse,
+    };
+  }
+
+  const limited = (maxBytes?: number, flags: Registry<App> = registry) =>
+    createMcpServer(flags, { context: () => ({ app: createApp() }), maxBytes });
+
+  it("answers a body of exactly 4 MiB and refuses one byte more", async () => {
+    const fits = await stream(limited(), pingOf(4 * MIB));
+    expect(fits).toMatchObject({ status: 200, read: 4 * MIB, cancelled: false });
+    expect(resultOf(fits.body)).toEqual({});
+    const over = await stream(limited(), pingOf(4 * MIB + 1));
+    expect(over.status).toBe(413);
+    expect(over.body).toEqual({
+      jsonrpc: "2.0",
+      id: null,
+      error: {
+        code: -32600,
+        message: "Invalid Request: the body is larger than 4194304 bytes. Send a smaller input.",
+      },
+    });
+  });
+
+  it.each([
+    ["no content-length", {}],
+    ["a content-length that is too small", { "content-length": "10" }],
+  ])("stops one chunk past the limit with %s", async (_, headers) => {
+    const { status, read, cancelled } = await stream(limited(), pingOf(16 * MIB), headers);
+    expect({ status, read, cancelled }).toEqual({
+      status: 413,
+      read: 4 * MIB + CHUNK,
+      cancelled: true,
+    });
+  });
+
+  it("reads nothing when content-length is past the limit", async () => {
+    const headers = { "content-length": String(16 * MIB) };
+    expect(await stream(limited(), pingOf(16 * MIB), headers)).toMatchObject({
+      status: 413,
+      read: 0,
+    });
+  });
+
+  it("takes the host's maxBytes, whatever an operation's http.maxBytes says", async () => {
+    expect((await stream(limited(5 * MIB), pingOf(5 * MIB))).status).toBe(200);
+    expect((await stream(limited(100), pingOf(101))).status).toBe(413);
+    const upload = defineOperation<App>()({
+      name: "files.upload",
+      kind: "read",
+      description: "Read a file.",
+      input: toStandardJsonSchema(v.object({ file: v.string() })),
+      http: { maxBytes: 8 * MIB },
+      mcp: { tool: "upload_file", title: "Upload a file" },
+      run: ({ file }) => file.length,
+    });
+    const files = createRegistry([upload], {
+      name: "files",
+      version: "1.0.0",
+      callers: ["mcp", "http"],
+    });
+    const message = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "upload_file", arguments: { file: "x".repeat(5 * MIB) } },
+    });
+    expect((await stream(limited(undefined, files), message)).status).toBe(413);
+    const raised = await stream(limited(8 * MIB, files), message);
+    expect(resultOf(raised.body).structuredContent).toMatchObject({ ok: true, output: 5 * MIB });
+  });
+
+  it("answers a body that breaks off midway with a parse error", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start: (controller) => controller.enqueue(new TextEncoder().encode(ping.slice(0, 20))),
+      pull: (controller) => controller.error(new Error("connection reset")),
+    });
+    const response = await limited().fetch(
+      new Request(URL_, { method: "POST", body, duplex: "half" } as RequestInit),
+    );
+    expect(response.status).toBe(400);
+    expect(errorOf((await response.json()) as JsonRpcResponse).code).toBe(-32700);
+  });
+});
+
 describe("stdio", () => {
   function streams(chunks: string[]) {
     const encoder = new TextEncoder();

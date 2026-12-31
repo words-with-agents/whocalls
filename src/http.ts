@@ -7,6 +7,7 @@ import {
   jsonSchemaOf,
   outputSchemaOf,
   READ_ONLY_HEADER,
+  readBody,
   refusal,
   type HostContext,
 } from "./adapter.ts";
@@ -231,22 +232,6 @@ function manifestEntry(op: Operation<never>): HttpManifestOperation {
     cli: cli && { command: cli.command, positional: cli.positional, default: cli.default },
     exclude: op.exclude,
   };
-}
-
-/** The body as text, or `undefined` past `maxBytes`, counted before and while reading. */
-async function readBody(request: Request, maxBytes: number): Promise<string | undefined> {
-  if (Number(request.headers.get("content-length")) > maxBytes) return undefined;
-  if (!request.body) return "";
-  const decoder = new TextDecoder();
-  let size = 0;
-  let text = "";
-  for await (const chunk of request.body) {
-    size += chunk.byteLength;
-    // Leaving the loop cancels the stream, so a sender with no or a false length stops here.
-    if (size > maxBytes) return undefined;
-    text += decoder.decode(chunk, { stream: true });
-  }
-  return text + decoder.decode();
 }
 
 function methodFailure(allowed: "GET" | "POST"): Failure {

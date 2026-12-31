@@ -372,7 +372,7 @@ export const cli = createCli(registry, {
 
 ## Declare MCP tools
 
-Call `createMcpServer` for an SDK-free server with `fetch` (passing `Request` to `context`) and `stdio` (passing `undefined`). It supports `2026-07-28`, `2025-11-25` and `2025-06-18`. With `mcp` in `callers`, passing `mcp: server` to `createCli` adds `acme mcp` over stdio. A client that cancels a call, by `notifications/cancelled` on stdio or by closing the HTTP response, aborts `ctx.signal`. A call cancelled before its handler starts never runs. A handler that ignores the signal runs on, and a write stopped midway keeps what it changed. Once a call finishes, its `ctx.signal` no longer aborts. For background work or a returned stream, put your shutdown signal in `app` and use `ctx.app.shutdown`.
+Call `createMcpServer` for an SDK-free server with `fetch` (passing `Request` to `context`) and `stdio` (passing `undefined`). It supports `2026-07-28`, `2025-11-25` and `2025-06-18`. `fetch` answers a body over `4194304` bytes with `413`. For larger inputs, such as base64 files, raise `maxBytes`; an operation's `http.maxBytes` applies only to its HTTP route. With `mcp` in `callers`, passing `mcp: server` to `createCli` adds `acme mcp` over stdio. A client that cancels a call, by `notifications/cancelled` on stdio or by closing the HTTP response, aborts `ctx.signal`. A call cancelled before its handler starts never runs. A handler that ignores the signal runs on, and a write stopped midway keeps what it changed. Once a call finishes, its `ctx.signal` no longer aborts. For background work or a returned stream, put your shutdown signal in `app` and use `ctx.app.shutdown`.
 
 ### `src/mcp.ts`
 
