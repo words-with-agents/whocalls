@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { getEventListeners } from "node:events";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import * as v from "valibot";
-import { describe, expect, expectTypeOf, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vite-plus/test";
 import {
   createRegistry,
   defineOperation,
@@ -1058,7 +1058,7 @@ describe("onCall", () => {
     type Handler = (runCtx: RunContext<null>) => unknown;
 
     /** Reads named by key. Each audit write stays open until the test lands it. */
-    function held(handlers: Record<string, Handler>) {
+    function held(handlers: Record<string, Handler>, timeoutMs: Record<string, number> = {}) {
       const operation = defineOperation<null>();
       const finished: string[] = [];
       const open: { name: string; land(): void; fail(): void }[] = [];
@@ -1070,6 +1070,7 @@ describe("onCall", () => {
             summary: "Run.",
             description: "Runs.",
             input: toStandardJsonSchema(v.object({})),
+            timeoutMs: timeoutMs[name],
             run: async (_input, runCtx) => handler(runCtx),
           }),
         ),
@@ -1127,23 +1128,19 @@ describe("onCall", () => {
         },
         "WHOCALLS_FAILED",
       ],
-      ["times out", () => new Promise(() => {}), "WHOCALLS_TIMEOUT"],
       ["is cancelled", ({ signal }) => signal.throwIfAborted(), "WHOCALLS_FAILED"],
     ])("waits for nested writes when the outer call %s, though one fails", async (_, end, code) => {
       const controller = new AbortController();
-      const ended = Promise.withResolvers<void>();
       const { start, open, result } = held({
         "outer.run": async (runCtx) => {
           await runCtx.call("leaf.run", {});
           controller.abort();
-          ended.resolve();
           return end(runCtx);
         },
         "leaf.run": () => null,
       });
-      const done = start({ signal: controller.signal, timeoutMs: 5 });
-      await ended.promise;
-      await vi.waitFor(() => expect(open).toHaveLength(2));
+      const done = start({ signal: controller.signal });
+      await settle();
       open[1]!.land();
       await settle();
       expect(result()).toBeUndefined();
@@ -1152,7 +1149,68 @@ describe("onCall", () => {
       expect(failure(result()!).failure.code).toBe(code);
     });
 
-    it("keeps at most 32 writes open for a handler that calls in turn", async () => {
+    describe("when a nested write hangs", () => {
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it.each<[string, Handler, string | undefined]>([
+        ["returns", () => null, undefined],
+        ["never returns", () => new Promise(() => {}), "WHOCALLS_TIMEOUT"],
+        ["is cancelled", ({ signal }) => signal.throwIfAborted(), "WHOCALLS_FAILED"],
+      ])("ends at the time limit when the handler %s", async (_, end, code) => {
+        const controller = new AbortController();
+        const { start, open, result } = held({
+          "outer.run": async (runCtx) => {
+            await runCtx.call("leaf.run", {});
+            controller.abort();
+            return end(runCtx);
+          },
+          "leaf.run": () => null,
+        });
+        const done = start({ signal: controller.signal, timeoutMs: 1000 });
+        await settle();
+        open[1]?.land();
+        vi.advanceTimersByTime(999);
+        await settle();
+        expect(result()).toBeUndefined();
+        vi.advanceTimersByTime(1);
+        await settle();
+        open[1]!.land();
+        await done;
+        const ended = result()!;
+        expect(ended.ok ? undefined : ended.failure.code).toBe(code);
+        // Nobody waits for it now, so its failure must not become an unhandled rejection.
+        open[0]!.fail();
+        await settle();
+      });
+
+      it("ends at the limit of the nested call that made it when the outermost has none", async () => {
+        const { start, finished, open, result } = held(
+          {
+            "outer.run": (runCtx) => runCtx.call("middle.run", {}),
+            "middle.run": (runCtx) => runCtx.call("leaf.run", {}),
+            "leaf.run": () => null,
+          },
+          { "middle.run": 1000 },
+        );
+        const done = start();
+        await settle();
+        expect(finished).toEqual(["leaf.run", "middle.run", "outer.run"]);
+        open[1]!.land();
+        open[2]!.land();
+        await settle();
+        expect(result()).toBeUndefined();
+        vi.advanceTimersByTime(1000);
+        await done;
+        expect(result()?.ok).toBe(true);
+      });
+    });
+
+    it("keeps at most 8 writes open for a handler that calls in turn", async () => {
       let returned = 0;
       const { start, open, result } = held({
         "outer.run": async (runCtx) => {
@@ -1162,7 +1220,7 @@ describe("onCall", () => {
       });
       const done = start();
       await settle();
-      expect([returned, open.length]).toEqual([31, 32]);
+      expect([returned, open.length]).toEqual([7, 8]);
       let most = 0;
       while (open.length) {
         most = Math.max(most, open.length);
@@ -1170,7 +1228,7 @@ describe("onCall", () => {
         await settle();
       }
       await done;
-      expect([returned, most, result()?.ok]).toEqual([100, 32, true]);
+      expect([returned, most, result()?.ok]).toEqual([100, 8, true]);
     });
 
     it("does not wait for a nested call left running, which then waits for its own write", async () => {

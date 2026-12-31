@@ -59,8 +59,9 @@ export interface RegistryOptions<App = unknown> {
   unknown?(name: string): { why: string; fix?: string } | undefined;
   /**
    * Called after every call, for usage counts and audit (whoacted), in the order the calls finish.
-   * The outermost caller waits for it, nested calls included; a handler does not wait for its nested
-   * calls', so those writes can overlap. Errors here are swallowed.
+   * The outermost caller waits for it, nested calls included, though no longer for a nested call's than
+   * the time limit it ran under. A handler does not wait for its nested calls', so those writes can
+   * overlap. Errors here are swallowed.
    */
   onCall?(event: CallEvent): void | Promise<void>;
   /** The limit for an operation without its own `timeoutMs`. A `longRunning` operation has none unless it sets its own. */
@@ -212,9 +213,9 @@ export async function checkRegistryAccess<App>(
 const MAX_ISSUES = 100;
 const MAX_PATH = 1000;
 
-// Enough that a handler rarely waits, few enough that a job of 50,000 nested calls does not flood
-// the host's database.
-const MAX_AUDIT_WRITES = 32;
+// Under 10, a common size for a connection pool, so that one job leaves connections for the queries of
+// its own handler and of other requests.
+const MAX_AUDIT_WRITES = 8;
 
 /** The `onCall` writes an outermost call and its nested calls have in flight. */
 interface AuditWrites {
@@ -247,9 +248,10 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     ctx: CallContext<App>,
     parent?: string,
     audit: AuditWrites = { pending: new Set(), limit: MAX_AUDIT_WRITES },
+    deadline = Infinity,
   ): Promise<Result> {
     let unexpected: unknown;
-    const result = await pipeline(name, input, ctx, parent, audit, (error) => {
+    const result = await pipeline(name, input, ctx, parent, audit, deadline, (error) => {
       unexpected = error;
     });
     let write: void | Promise<void> = undefined;
@@ -265,7 +267,7 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     } catch {
       // Audit and counters must not change the result the caller gets.
     }
-    const landed = write && track(write, audit.pending);
+    const landed = write && track(write, audit.pending, deadline);
     if (parent === undefined) {
       // Nobody waits after this, so a nested call the handler left running waits for its own write.
       audit.limit = 0;
@@ -282,6 +284,8 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     ctx: CallContext<App>,
     parent: string | undefined,
     audit: AuditWrites,
+    /** When the time limit of the calls around this one passes, on the `performance.now()` clock. */
+    deadline: number,
     onUnexpected: (error: unknown) => void,
   ): Promise<Result> {
     const started = performance.now();
@@ -402,6 +406,7 @@ export function createRegistry<const Ops extends readonly Operation[]>(
             { ...nested, signal: child.signal },
             name,
             audit,
+            nestedDeadline,
           );
           if (result.ok) return result.output;
           throw new OperationError(result.failure);
@@ -412,6 +417,7 @@ export function createRegistry<const Ops extends readonly Operation[]>(
     };
 
     const limit = ctx.timeoutMs ?? op.timeoutMs ?? (op.longRunning ? undefined : options.timeoutMs);
+    const nestedDeadline = Math.min(deadline, performance.now() + (limit ?? Infinity));
     let raw: unknown;
     const source = ctx.signal && parent === undefined ? relay(ctx.signal) : ctx.signal;
     if (source) follow(source, controller);
@@ -529,16 +535,28 @@ export function createRegistry<const Ops extends readonly Operation[]>(
   return registry;
 }
 
-/** Keeps `write` in `pending` until it settles. The promise it returns never rejects. */
-function track(write: Promise<void>, pending: Set<Promise<void>>): Promise<void> {
-  const landed: Promise<void> = (async () => {
+/**
+ * Keeps `write` in `pending` until it settles or `deadline` passes, so a write that hangs cannot hold
+ * a call with a time limit. The promise it returns settles with the write, and never rejects.
+ */
+function track(write: Promise<void>, pending: Set<Promise<void>>, deadline: number): Promise<void> {
+  const landed = (async () => {
     try {
       await write;
     } catch {
       // As for a synchronous throw: audit must not change the result the caller gets.
     }
-  })().then(() => void pending.delete(landed));
-  pending.add(landed);
+  })();
+  const waited: Promise<void> = new Promise<void>((resolve) => {
+    // `setTimeout` runs an infinite delay at once.
+    const timer =
+      deadline === Infinity ? undefined : setTimeout(resolve, deadline - performance.now());
+    void landed.then(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  }).then(() => void pending.delete(waited));
+  pending.add(waited);
   return landed;
 }
 

@@ -146,7 +146,11 @@ type OperationInput<R, Name>;         // what a caller sends, before validation
 type OperationOutput<R, Name>;        // the handler's output
 ```
 
-`onCall` is awaited, so an audit write lands before the caller gets its result, and it receives nested calls too, with `parent` set. The outermost call waits for the writes of every nested call that finished before it. A nested `ctx.call` returns to its handler without waiting for its own write, so those writes can overlap, and a handler cannot count on reading them. Two cases still wait: a nested call that finds 32 of the outermost call's writes in flight, its own included, so a handler that makes 50,000 calls in turn never has more than 32 open, and a nested call that finishes after the outermost call, since nothing else would wait for it. It is the one place an unexpected error's text goes: `error` is set on the call whose handler or `report` threw it, and not on the outer call that passes the nested failure on.
+`onCall` is awaited, so an audit write lands before the caller gets its result, and it receives nested calls too, with `parent` set. The outermost call waits for the writes of every nested call that finished before it. A time limit ends that wait: a nested write still open when the limit of a handler it was made under passes is left running, its error is swallowed, and the outermost call ends with what its handler returned, or `WHOCALLS_TIMEOUT` when the handler had not finished. Without a limit, a nested write that never settles holds the outermost call, and cancelling does not end the wait. The outermost call's own write has no limit.
+
+A nested `ctx.call` returns to its handler without waiting for its own write, so those writes can overlap. A handler cannot count on reading them, and an `onCall` that writes through a transaction its handler opened may run after the commit: give the audit its own connection, which also keeps it when the transaction rolls back. Two cases still wait: a nested call that finds 8 of the outermost call's writes in flight, its own included, so a handler that makes calls in turn never has more than 8 open and leaves room in a connection pool of 10, and a nested call that finishes after the outermost call, since nothing else would wait for it.
+
+It is the one place an unexpected error's text goes: `error` is set on the call whose handler or `report` threw it, and not on the outer call that passes the nested failure on.
 
 `createRegistry` throws an `OperationDefinitionError` naming the operation when:
 
