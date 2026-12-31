@@ -593,7 +593,7 @@ export async function listFlags(): Promise<string[]> {
 
 Permissions control which callers may list or run operations. Registry `allow` runs first and short-circuits operation `allow` on refusal. Both return `true` or `{ needs }`, synchronously or asynchronously.
 
-Calling `registry.list(ctx)` awaits permissions without input, while calls recheck with validated input. Omitting `user` denies writes only if your host policy requires a signed-in user.
+Calling `registry.list(ctx)` awaits permissions without input, while calls recheck with validated input. `search_operations` and CLI help for one group check only the operations that match, so an `allow` that throws for another operation does not fail them. Omitting `user` denies writes only if your host policy requires a signed-in user.
 
 Setting `readOnly: true` (or CLI `--read-only`) refuses non-reads unless `readOnlyWhen(input)` returns true. Read-only lists and MCP tools can still include a conditional write whose input is later refused.
 
