@@ -12,7 +12,7 @@ export interface CallContext<App = unknown> {
   actor?: { id: string; kind: "agent" | "program"; name?: string };
   readOnly?: boolean;
   signal?: AbortSignal;
-  /** Stops this call after this many milliseconds, in place of every other limit. Only the CLI's `--timeout` sets it. */
+  /** How long `allow` and then the handler may each take, in milliseconds, in place of every other limit. Only the CLI's `--timeout` sets it. */
   timeoutMs?: number;
   /** Set only by an adapter that asked a person directly, such as the CLI prompt in a terminal. */
   confirmedByPerson?: boolean;
@@ -123,11 +123,11 @@ export interface OperationDefinition<App, Input, Output, Accepts = Input> {
   idempotent?: boolean;
   /** A write that only adds, such as a new note, and never overwrites or deletes. MCP serves it with `destructiveHint: false`. Only on `write`. */
   additive?: true;
-  /** Stops the handler after this many milliseconds, in place of the registry's `timeoutMs`. */
+  /** Stops the handler after this many milliseconds, in place of the registry's `timeoutMs`. `allow` gets as long before it. */
   timeoutMs?: number;
   /**
    * It can take minutes. The registry's default `timeoutMs` and a remote registry's request limit
-   * do not apply, and MCP and the CLI tell the caller to wait for it.
+   * do not apply to its handler, and MCP and the CLI tell the caller to wait for it.
    */
   longRunning?: true;
   /** `true` when it reaches outside the app, such as a third-party API; `false` when it stays inside. MCP serves it as `openWorldHint`. */

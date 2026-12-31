@@ -591,7 +591,7 @@ export async function listFlags(): Promise<string[]> {
 
 ## Restrict writes
 
-Permissions control which callers may list or run operations. Registry `allow` runs first and short-circuits operation `allow` on refusal. Both return `true` or `{ needs }`, synchronously or asynchronously.
+Permissions control which callers may list or run operations. Registry `allow` runs first and short-circuits operation `allow` on refusal. Both return `true` or `{ needs }`, synchronously or asynchronously. `allow` may take as long as the call's time limit, and the handler then gets the whole limit for itself. Past it the call fails with `WHOCALLS_TIMEOUT` and the handler never runs. A list fails once `allow` holds it past the registry's `timeoutMs`. Without a limit, only a cancel ends the wait.
 
 Calling `registry.list(ctx)` awaits permissions without input, while calls recheck with validated input. `search_operations` and CLI help for one group check only the operations that match, so an `allow` that throws for another operation does not fail them. Omitting `user` denies writes only if your host policy requires a signed-in user.
 
@@ -1047,14 +1047,14 @@ Individual flags override fields in `--input`. No local timeout applies by defau
 | Option or metadata     | Behavior                                                                                                                                                                                                                                |
 | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--input <value>`      | Accepts JSON, `@file` (relative to `cwd` or process directory) or `-` for stdin                                                                                                                                                         |
-| `--timeout <ms>`       | Whole milliseconds `1` to `2147483647`, overrides handler timeout                                                                                                                                                                       |
+| `--timeout <ms>`       | Whole milliseconds `1` to `2147483647`, for the permission check and again for the handler                                                                                                                                              |
 | Flag parsing           | Nullable flags accept `null`, scalar unions try types in order (preferring unrestricted text), enums enforce listed values, repeated array flags append, object unions expose all properties and require those required in every branch |
 | `cli.command`          | Replaces default dotted command words                                                                                                                                                                                                   |
 | `cli.positional`       | Reserves required inputs and fills optional ones in order (`<req>` and `[opt]` in help)                                                                                                                                                 |
 | `cli.default: true`    | Runs command on parent group (needs at least two words, unique in group, labeled `(default)`)                                                                                                                                           |
 | `cli.format(output)`   | Replaces text output on success                                                                                                                                                                                                         |
 | `cli.exitCode(output)` | Overrides successful exit code without changing `ok`                                                                                                                                                                                    |
-| `longRunning: true`    | Adds a minutes warning to help, skips registry timeout, shows text progress after 2 seconds                                                                                                                                             |
+| `longRunning: true`    | Adds a minutes warning to help, skips registry timeout for its handler, shows text progress after 2 seconds                                                                                                                             |
 | `timeoutMs`            | Operation timeout overrides registry default                                                                                                                                                                                            |
 
 ## Results and failures
@@ -1070,7 +1070,7 @@ Rejections before `run` report `changed: "no"`. A write that throws or times out
 | `WHOCALLS_NOT_ALLOWED`       | 403         | 1             | Permission hook refused. `needs` says what is missing.                                                               |
 | `WHOCALLS_APPROVAL_REQUIRED` | 409         | 1             | Approval missing. Optional `approvalUrl` points to the approval page.                                                |
 | `WHOCALLS_CANCELLED`         | 499         | 1             | `ctx.signal` aborted before `run`. A single-use approval already checked stays used.                                 |
-| `WHOCALLS_TIMEOUT`           | 504         | 1             | The call, or the access read before it, exceeded its time limit.                                                     |
+| `WHOCALLS_TIMEOUT`           | 504         | 1             | The handler, or the permission check before it, exceeded its time limit.                                             |
 | `WHOCALLS_FAILED`            | 500         | 1             | Unexpected handler or `report` error hidden from callers and sent to [`onCall`](#trace-ui-calls).                    |
 | `WHOCALLS_HOST_FAILED`       | 500         | 1             | Adapter caught a throwing host hook (`context`, `allow`, `approval.check`, `unknown`, `caller`) and hid its message. |
 
