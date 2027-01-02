@@ -89,8 +89,8 @@ async function main(argv: string[]): Promise<number> {
       }));
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
-      const short = raw.split(".")[0] ?? raw;
-      throw usage(`${short}.`, "Run `whocalls --help`.");
+      const short = raw.split(". To specify a positional argument")[0] ?? raw;
+      throw usage(short.endsWith(".") ? short : `${short}.`, "Run `whocalls --help`.");
     }
     if (values.version) {
       const { version } = JSON.parse(
