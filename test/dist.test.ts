@@ -80,6 +80,22 @@ export const registry = createRegistry([ping], { name: "net", version: "1.0.0", 
     expect(badFormat.status).toBe(2);
     expect(badFormat.stderr).toContain("--format yaml is not a format");
     await expect(rm(marker)).rejects.toThrow();
+
+    const help = spawnSync(process.execPath, ["dist/bin.mjs", "--help"], {
+      encoding: "utf8",
+      env: { ...process.env, AI_AGENT: "0" },
+    });
+    expect(help.status).toBe(0);
+    expect(help.stdout).not.toContain("no problems");
+    for (const line of help.stdout.split("\n")) expect(line.length).toBeLessThanOrEqual(80);
+
+    const badFlag = spawnSync(process.execPath, ["dist/bin.mjs", "--bogus-flag"], {
+      encoding: "utf8",
+      env: { ...process.env, AI_AGENT: "0" },
+    });
+    expect(badFlag.status).toBe(2);
+    expect(badFlag.stderr).toContain("Unknown option '--bogus-flag'");
+    expect(badFlag.stderr).toContain("whocalls --help");
   });
 
   it("says how to run a TypeScript registry when Node cannot", async () => {

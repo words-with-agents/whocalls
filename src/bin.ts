@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { createOut, failure, FailureError, resolveProfile } from "readerly";
+import { createOut, failure, FailureError, readerFlags, resolveProfile } from "readerly";
 import { formatMatrix } from "./matrix.ts";
 import type { Registry } from "./registry.ts";
 
@@ -11,8 +11,9 @@ const HELP = `whocalls: prints the operation by caller matrix of a registry modu
 
 Usage: whocalls <module> [--json]
 
-<module> is a file that exports a registry as \`registry\` or as its default export.
-Run \`checkInterfaces\` from \`whocalls/check\` in a test to fail on a missing interface.`;
+<module> is a file that exports a registry as \`registry\` or as its default
+export. Run \`checkInterfaces\` from \`whocalls/check\` in a test to fail on a
+missing interface.`;
 
 function isRegistry(value: unknown): value is Registry {
   return (
@@ -70,31 +71,38 @@ function loadFailure(error: unknown, file: string): FailureError | undefined {
 }
 
 async function main(argv: string[]): Promise<number> {
+  const { rest } = readerFlags(argv);
   const out = createOut({ tool: "whocalls", argv });
   try {
     // readerly keeps a bad `--format` or `--max-chars` until `end()`; reject it before importing `<module>`.
     resolveProfile({ tool: "whocalls", argv });
-    const { positionals, values } = parseArgs({
-      args: argv,
-      allowPositionals: true,
-      options: {
-        help: { type: "boolean" },
-        version: { type: "boolean" },
-        json: { type: "boolean" },
-        format: { type: "string" },
-      },
-    });
+    let positionals: string[];
+    let values: { help?: boolean; version?: boolean };
+    try {
+      ({ positionals, values } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: {
+          help: { type: "boolean", short: "h" },
+          version: { type: "boolean", short: "v" },
+        },
+      }));
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      const short = raw.split(".")[0] ?? raw;
+      throw usage(`${short}.`, "Run `whocalls --help`.");
+    }
     if (values.version) {
       const { version } = JSON.parse(
         readFileSync(new URL("../package.json", import.meta.url), "utf8"),
       ) as { version: string };
-      out.write(version);
-      return out.end();
+      process.stdout.write(`${version}\n`);
+      return 0;
     }
     const [file, ...extra] = positionals;
     if (values.help) {
-      out.write(HELP);
-      return out.end();
+      process.stdout.write(`${HELP}\n`);
+      return 0;
     }
     if (file === undefined) {
       throw usage(
